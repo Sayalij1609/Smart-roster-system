@@ -1,0 +1,1491 @@
+from datetime import date, datetime
+import logging
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
+
+VALID_CHECK_MODES = {"allocation", "validation"}
+VALID_SCHEDULE_STATUS_MAP = {
+    "working": "Working",
+    "weekly off": "Weekly Off",
+    "leave": "Leave",
+    "comp-off": "Comp-Off",
+    "public holiday off": "Public Holiday Off",
+}
+
+
+def _normalize_status(value: str | None) -> str:
+    """Normalize status text for consistent case- and whitespace-insensitive comparison."""
+    return (value or "").strip().lower()
+
+
+class ProcessNotFoundError(LookupError):
+    """Raised when the requested process_id does not exist in the database."""
+
+
+class RosterNotFoundError(LookupError):
+    """Raised when the requested roster_id does not exist in the database."""
+
+
+class RosterEntryNotFoundError(LookupError):
+    """Raised when the requested roster entry_id does not exist in the database."""
+
+
+class DraftRosterRequiredError(ValueError):
+    """Raised when allocation is attempted without a valid Draft roster."""
+
+
+def _parse_roster_date(roster_date: date | datetime | str) -> date:
+    """Normalize and validate roster_date as a datetime.date instance."""
+    if isinstance(roster_date, datetime):
+        return roster_date.date()
+    if isinstance(roster_date, date):
+        return roster_date
+    if isinstance(roster_date, str):
+        try:
+            return date.fromisoformat(roster_date.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid roster_date '{roster_date}'. Expected YYYY-MM-DD format."
+            ) from exc
+    raise ValueError("roster_date must be a date or ISO YYYY-MM-DD string.")
+
+
+def _to_postgres_weekday(target_date: date) -> int:
+    """
+    Convert Python weekday (Monday=0 .. Sunday=6) to PostgreSQL EXTRACT(DOW)
+    mapping (Sunday=0, Monday=1, ..., Saturday=6).
+    """
+    return (target_date.weekday() + 1) % 7
+
+
+def _get_process(db: Session, process_id: int) -> dict[str, Any]:
+    """Fetch the target process record or raise ProcessNotFoundError."""
+    row = (
+        db.execute(
+            text(
+                """
+                SELECT process_id, brand_id, process_code, process_name, status
+                FROM processes
+                WHERE process_id = :process_id
+                """
+            ),
+            {"process_id": process_id},
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        raise ProcessNotFoundError(f"Process with ID {process_id} was not found.")
+    return dict(row)
+
+
+def _resolve_target_roster_id(
+    db: Session,
+    roster_date: date,
+    roster_id: int | None,
+    check_mode: str,
+) -> int | None:
+    """
+    Resolve which roster version should be inspected for existing working entries.
+
+    - In 'allocation' mode:
+      Only Draft rosters matching roster_date's month and year are permitted.
+      Published, Finalised, and Archived rosters are rejected, and if no Draft
+      roster exists for the target month/year, DraftRosterRequiredError is raised.
+    - In 'validation' mode:
+      Draft, Published, and Finalised rosters matching roster_date's month and year
+      may be inspected. Archived rosters are not permitted.
+    """
+    if roster_id is not None:
+        row = (
+            db.execute(
+                text(
+                    """
+                    SELECT roster_id, month, year, version, status
+                    FROM rosters
+                    WHERE roster_id = :roster_id
+                    """
+                ),
+                {"roster_id": roster_id},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
+
+        roster_month = int(row["month"])
+        roster_year = int(row["year"])
+        if roster_month != roster_date.month or roster_year != roster_date.year:
+            raise ValueError(
+                f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
+                f"match requested roster_date ({roster_date.year:04d}-{roster_date.month:02d})."
+            )
+
+        raw_status = row.get("status")
+        roster_status = _normalize_status(raw_status)
+
+        if roster_status == "archived":
+            raise ValueError(
+                f"Roster ID {roster_id} is Archived and cannot be used in {check_mode} mode."
+            )
+
+        if check_mode == "allocation":
+            if roster_status != "draft":
+                raise DraftRosterRequiredError(
+                    f"Roster ID {roster_id} has status '{raw_status}'. "
+                    "Allocation is only allowed on Draft rosters; create a Draft roster first."
+                )
+        elif roster_status not in {"draft", "published", "finalised"}:
+            raise ValueError(
+                f"Roster ID {roster_id} has unsupported status '{raw_status}' for validation."
+            )
+
+        return int(row["roster_id"])
+
+    if check_mode == "allocation":
+        row = (
+            db.execute(
+                text(
+                    """
+                    SELECT roster_id
+                    FROM rosters
+                    WHERE month = :month
+                      AND year = :year
+                      AND LOWER(TRIM(COALESCE(status, ''))) = 'draft'
+                    ORDER BY version DESC, roster_id DESC
+                    LIMIT 1
+                    """
+                ),
+                {
+                    "month": roster_date.month,
+                    "year": roster_date.year,
+                },
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise DraftRosterRequiredError(
+                f"No Draft roster exists for {roster_date.year:04d}-{roster_date.month:02d}. "
+                "Please create a Draft roster before allocation."
+            )
+        return int(row["roster_id"])
+
+    # Validation mode without an explicit roster_id inspects the active non-archived
+    # roster for the requested month/year (preferring Finalised > Published > latest Draft).
+    row = (
+        db.execute(
+            text(
+                """
+                SELECT roster_id
+                FROM rosters
+                WHERE month = :month
+                  AND year = :year
+                  AND LOWER(TRIM(COALESCE(status, 'Draft'))) IN ('finalised', 'published', 'draft')
+                ORDER BY
+                    CASE LOWER(TRIM(COALESCE(status, 'Draft')))
+                        WHEN 'finalised' THEN 1
+                        WHEN 'published' THEN 2
+                        ELSE 3
+                    END ASC,
+                    version DESC,
+                    roster_id DESC
+                LIMIT 1
+                """
+            ),
+            {
+                "month": roster_date.month,
+                "year": roster_date.year,
+            },
+        )
+        .mappings()
+        .first()
+    )
+    return int(row["roster_id"]) if row is not None else None
+
+
+def _get_process_operating_info(
+    db: Session,
+    process: dict[str, Any],
+    roster_date: date,
+    pg_weekday: int,
+) -> dict[str, Any]:
+    """
+    Determine whether the process is operational on roster_date and its required_staff.
+
+    Checks:
+    1. The process record itself must have Active status.
+    2. An effective process_rules record must cover roster_date (NULL effective_to = open-ended).
+    3. A corresponding process_day_rules record must exist for pg_weekday (Sunday=0..Saturday=6)
+       and have is_operational = True.
+    """
+    process_status = _normalize_status(process.get("status"))
+    if process_status != "active":
+        return {
+            "rule_id": None,
+            "day_rule_id": None,
+            "process_operational": False,
+            "required_staff": 0,
+            "message": f"Process is closed on {roster_date.isoformat()} (process status is not Active).",
+        }
+
+    # Pick the most recent effective rule covering roster_date (preferring bounded overrides on tie).
+    rule_row = (
+        db.execute(
+            text(
+                """
+                SELECT rule_id, operating_type, effective_from, effective_to
+                FROM process_rules
+                WHERE process_id = :process_id
+                  AND effective_from <= :roster_date
+                  AND (effective_to IS NULL OR effective_to >= :roster_date)
+                ORDER BY effective_from DESC, (effective_to IS NULL) ASC, rule_id DESC
+                LIMIT 1
+                """
+            ),
+            {
+                "process_id": process["process_id"],
+                "roster_date": roster_date,
+            },
+        )
+        .mappings()
+        .first()
+    )
+
+    if rule_row is None:
+        return {
+            "rule_id": None,
+            "day_rule_id": None,
+            "process_operational": False,
+            "required_staff": 0,
+            "message": f"Process is closed on {roster_date.isoformat()} (no active process rule found).",
+        }
+
+    rule_id = int(rule_row["rule_id"])
+    day_rule_row = (
+        db.execute(
+            text(
+                """
+                SELECT day_rule_id, is_operational, minimum_staff
+                FROM process_day_rules
+                WHERE rule_id = :rule_id
+                  AND day_of_week = :day_of_week
+                LIMIT 1
+                """
+            ),
+            {
+                "rule_id": rule_id,
+                "day_of_week": pg_weekday,
+            },
+        )
+        .mappings()
+        .first()
+    )
+
+    if day_rule_row is None:
+        return {
+            "rule_id": rule_id,
+            "day_rule_id": None,
+            "process_operational": False,
+            "required_staff": 0,
+            "message": (
+                f"Process is closed on {roster_date.isoformat()} "
+                f"(no day rule configured for weekday {pg_weekday})."
+            ),
+        }
+
+    day_rule_id = int(day_rule_row["day_rule_id"])
+    is_operational = bool(day_rule_row["is_operational"])
+    minimum_staff = int(day_rule_row["minimum_staff"] or 0)
+
+    if not is_operational:
+        return {
+            "rule_id": rule_id,
+            "day_rule_id": day_rule_id,
+            "process_operational": False,
+            "required_staff": 0,
+            "message": f"Process is closed on {roster_date.isoformat()}.",
+        }
+
+    return {
+        "rule_id": rule_id,
+        "day_rule_id": day_rule_id,
+        "process_operational": True,
+        "required_staff": minimum_staff,
+        "message": f"Process is operational on {roster_date.isoformat()}.",
+    }
+
+
+def _get_public_holiday_info(
+    db: Session,
+    brand_id: int,
+    roster_date: date,
+) -> dict[str, Any]:
+    """
+    Check whether roster_date is a public holiday for the process's brand
+    using holiday_calendars, holiday_calendar_brands, and public_holidays.
+
+    Public holidays are reported for downstream modules and do not exclude
+    employees from eligibility here.
+    """
+    row = (
+        db.execute(
+            text(
+                """
+                SELECT ph.holiday_name
+                FROM holiday_calendar_brands hcb
+                INNER JOIN holiday_calendars hc
+                    ON hc.calendar_id = hcb.calendar_id
+                INNER JOIN public_holidays ph
+                    ON ph.calendar_id = hc.calendar_id
+                WHERE hcb.brand_id = :brand_id
+                  AND LOWER(TRIM(COALESCE(hc.status, 'Active'))) = 'active'
+                  AND hcb.effective_from <= :roster_date
+                  AND (hcb.effective_to IS NULL OR hcb.effective_to >= :roster_date)
+                  AND ph.holiday_date = :roster_date
+                ORDER BY hcb.effective_from DESC, (hcb.effective_to IS NULL) ASC, hcb.id DESC
+                LIMIT 1
+                """
+            ),
+            {
+                "brand_id": brand_id,
+                "roster_date": roster_date,
+            },
+        )
+        .mappings()
+        .first()
+    )
+
+    if row is None:
+        return {
+            "is_public_holiday": False,
+            "holiday_name": None,
+        }
+
+    return {
+        "is_public_holiday": True,
+        "holiday_name": row["holiday_name"],
+    }
+
+
+def _get_all_employees(db: Session) -> list[dict[str, Any]]:
+    """Fetch all employees ordered deterministically by employee_id."""
+    rows = (
+        db.execute(
+            text(
+                """
+                SELECT employee_id, employee_code, full_name, status
+                FROM employees
+                ORDER BY employee_id ASC
+                """
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return [dict(row) for row in rows]
+
+
+def _get_assignments_by_employee(
+    db: Session,
+    process_id: int,
+    brand_id: int,
+) -> dict[int, list[dict[str, Any]]]:
+    """
+    Fetch assignments matching both process_id and its associated brand_id,
+    grouped by employee_id.
+    """
+    rows = (
+        db.execute(
+            text(
+                """
+                SELECT assignment_id, employee_id, brand_id, process_id,
+                       start_date, end_date, status
+                FROM employee_assignments
+                WHERE process_id = :process_id
+                  AND brand_id = :brand_id
+                ORDER BY start_date DESC, (end_date IS NULL) ASC, assignment_id DESC
+                """
+            ),
+            {
+                "process_id": process_id,
+                "brand_id": brand_id,
+            },
+        )
+        .mappings()
+        .all()
+    )
+
+    assignments_by_emp: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        emp_id = row["employee_id"]
+        assignments_by_emp.setdefault(emp_id, []).append(dict(row))
+    return assignments_by_emp
+
+
+def _select_valid_assignment(
+    assignments: list[dict[str, Any]],
+    roster_date: date,
+    preferred_assignment_ids: set[int] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """
+    Validate an employee's assignments for the requested process, brand, and date.
+
+    When preferred_assignment_ids is provided, validation is restricted strictly to
+    those exact assignment IDs and never silently falls back to another assignment.
+    NULL end_date is treated as an ongoing/currently valid assignment.
+    """
+    if preferred_assignment_ids is not None:
+        if not preferred_assignment_ids:
+            return None, "Requested assignment is not assigned to this process"
+
+        preferred_assignments = [
+            assignment
+            for assignment in assignments
+            if assignment["assignment_id"] in preferred_assignment_ids
+        ]
+        if not preferred_assignments:
+            return None, "Requested assignment is not assigned to this process"
+
+        preferred_active = [
+            assignment
+            for assignment in preferred_assignments
+            if _normalize_status(assignment.get("status")) == "active"
+        ]
+        if not preferred_active:
+            return None, "Requested assignment is inactive"
+
+        preferred_date_valid = [
+            assignment
+            for assignment in preferred_active
+            if assignment["start_date"] <= roster_date
+            and (assignment["end_date"] is None or assignment["end_date"] >= roster_date)
+        ]
+        if not preferred_date_valid:
+            return None, "Requested assignment is not valid on this date"
+
+        return preferred_date_valid[0], None
+
+    active_assignments = [
+        assignment
+        for assignment in assignments
+        if _normalize_status(assignment.get("status")) == "active"
+    ]
+    if not active_assignments:
+        return None, "Employee is not assigned to this process"
+
+    date_valid_assignments = [
+        assignment
+        for assignment in active_assignments
+        if assignment["start_date"] <= roster_date
+        and (assignment["end_date"] is None or assignment["end_date"] >= roster_date)
+    ]
+    if not date_valid_assignments:
+        return None, "Assignment is not valid on this date"
+
+    return date_valid_assignments[0], None
+
+
+def _get_availability_by_employee(
+    db: Session,
+    day_of_week: int,
+    roster_date: date,
+) -> dict[int, str]:
+    """
+    Fetch effective availability_type per employee for the requested weekday and date.
+    If multiple effective records exist, the most recently effective record wins.
+    """
+    rows = (
+        db.execute(
+            text(
+                """
+                SELECT employee_id, availability_type
+                FROM employee_availability
+                WHERE day_of_week = :day_of_week
+                  AND effective_from <= :roster_date
+                  AND (effective_to IS NULL OR effective_to >= :roster_date)
+                ORDER BY employee_id ASC,
+                         effective_from DESC,
+                         (effective_to IS NULL) ASC,
+                         availability_id DESC
+                """
+            ),
+            {
+                "day_of_week": day_of_week,
+                "roster_date": roster_date,
+            },
+        )
+        .mappings()
+        .all()
+    )
+
+    availability_map: dict[int, str] = {}
+    for row in rows:
+        emp_id = row["employee_id"]
+        if emp_id not in availability_map:
+            availability_map[emp_id] = row["availability_type"]
+    return availability_map
+
+
+def _get_approved_leave_employee_ids(db: Session, roster_date: date) -> set[int]:
+    """
+    Return employee IDs with an Approved leave covering roster_date.
+    Pending, Rejected, and Cancelled leaves do not block scheduling.
+    """
+    rows = db.execute(
+        text(
+            """
+            SELECT DISTINCT employee_id
+            FROM leaves
+            WHERE LOWER(TRIM(COALESCE(status, ''))) = 'approved'
+              AND start_date <= :roster_date
+              AND end_date >= :roster_date
+            """
+        ),
+        {"roster_date": roster_date},
+    ).scalars()
+    return set(rows.all())
+
+
+def _get_approved_comp_off_employee_ids(db: Session, roster_date: date) -> set[int]:
+    """
+    Return employee IDs with an Approved comp-off scheduled on roster_date (off_date).
+    Only off_date blocks scheduling; earned_date on other (or current) dates does not.
+    """
+    rows = db.execute(
+        text(
+            """
+            SELECT DISTINCT employee_id
+            FROM comp_offs
+            WHERE LOWER(TRIM(COALESCE(status, ''))) = 'approved'
+              AND off_date IS NOT NULL
+              AND off_date = :roster_date
+            """
+        ),
+        {"roster_date": roster_date},
+    ).scalars()
+    return set(rows.all())
+
+
+def _get_working_roster_entries_by_employee(
+    db: Session,
+    roster_date: date,
+    target_roster_id: int | None,
+    exclude_entry_id: int | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """
+    Return existing Working roster entries on roster_date scoped to target_roster_id.
+
+    Note: Shift-overlap checking (comparing shift_start/shift_end windows) will be
+    introduced later when multiple shifts per day are supported. For the initial
+    implementation, we assume at most one working assignment per employee per day.
+    """
+    if target_roster_id is None:
+        return {}
+
+    sql = """
+        SELECT re.entry_id, re.employee_id, re.assignment_id
+        FROM roster_entries re
+        INNER JOIN rosters r ON r.roster_id = re.roster_id
+        WHERE re.roster_id = :roster_id
+          AND re.roster_date = :roster_date
+          AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
+          AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
+    """
+    params: dict[str, Any] = {
+        "roster_id": target_roster_id,
+        "roster_date": roster_date,
+    }
+    if exclude_entry_id is not None:
+        sql += " AND re.entry_id <> :exclude_entry_id"
+        params["exclude_entry_id"] = exclude_entry_id
+
+    rows = db.execute(text(sql), params).mappings().all()
+
+    working_map: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        working_map.setdefault(row["employee_id"], []).append(dict(row))
+    return working_map
+
+
+def _has_existing_working_conflict(
+    existing_entries: list[dict[str, Any]],
+    selected_assignment_id: int,
+    check_mode: str,
+    exclude_entry_id: int | None,
+) -> bool:
+    """
+    Determine whether existing Working entries on roster_date block this employee.
+
+    Under the initial one-working-assignment-per-employee-per-day rule, any
+    remaining Working entry in existing_entries is a conflict:
+    - In 'allocation' mode, any existing Working entry prevents duplicate selection.
+    - In 'validation' mode with exclude_entry_id, the verified target entry has already
+      been removed from existing_entries, so any remaining Working entry (including a
+      duplicate sharing the same assignment_id) is a conflict.
+    - In 'validation' mode without exclude_entry_id, no entry is exempted, preventing
+      duplicate Working entries from being accepted just because they share the same
+      assignment_id.
+    """
+    return bool(existing_entries)
+
+
+def _build_excluded_entry(
+    employee: dict[str, Any],
+    reason: str,
+) -> dict[str, Any]:
+    """Build a standardized excluded employee payload."""
+    return {
+        "employee_id": employee["employee_id"],
+        "employee_code": employee["employee_code"],
+        "full_name": employee["full_name"],
+        "exclusion_reason": reason,
+    }
+
+
+def _validate_excluded_entry_context(
+    db: Session,
+    exclude_entry_id: int,
+    *,
+    resolved_roster_id: int | None,
+    parsed_date: date,
+    process_id: int,
+    preferred_assignment_id: int | None,
+) -> dict[str, Any]:
+    """
+    Fetch and validate an entry referenced by exclude_entry_id before ignoring it
+    in working-conflict checks so unrelated or mismatched entries are never skipped.
+    """
+    entry_row = _fetch_roster_entry_with_context(db, exclude_entry_id)
+
+    if resolved_roster_id is None or int(entry_row["roster_id"]) != resolved_roster_id:
+        raise ValueError(
+            f"exclude_entry_id {exclude_entry_id} belongs to roster {entry_row['roster_id']}, "
+            f"which does not match target roster {resolved_roster_id}."
+        )
+
+    if entry_row["roster_date"] != parsed_date:
+        raise ValueError(
+            f"exclude_entry_id {exclude_entry_id} is on date {entry_row['roster_date'].isoformat()}, "
+            f"which does not match requested roster_date {parsed_date.isoformat()}."
+        )
+
+    consistency_error = _validate_entry_consistency(
+        entry_row=entry_row,
+        expected_roster_id=resolved_roster_id,
+        parsed_expected_date=parsed_date,
+        expected_process_id=process_id,
+    )
+    if consistency_error is not None:
+        raise ValueError(consistency_error)
+
+    if _normalize_status(entry_row.get("schedule_status")) != "working":
+        raise ValueError(
+            f"exclude_entry_id {exclude_entry_id} has non-working status "
+            f"'{entry_row.get('schedule_status')}' and cannot be excluded as a Working entry."
+        )
+
+    if (
+        preferred_assignment_id is not None
+        and int(entry_row["assignment_id"]) != preferred_assignment_id
+    ):
+        raise ValueError(
+            f"exclude_entry_id {exclude_entry_id} references assignment "
+            f"{entry_row['assignment_id']}, which does not match preferred_assignment_id "
+            f"{preferred_assignment_id}."
+        )
+
+    return entry_row
+
+
+def get_eligible_employees(
+    db: Session,
+    process_id: int,
+    roster_date: date | datetime | str,
+    roster_id: int | None = None,
+    check_mode: str = "allocation",
+    exclude_entry_id: int | None = None,
+    preferred_assignment_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Determine which employees are eligible to work on a given process and date.
+
+    Supports two distinct modes:
+    - 'allocation' (default): checks eligibility before creating a new roster entry.
+      Requires a Draft roster for roster_date's month and year; employees with any
+      Working entry on roster_date in that Draft roster are excluded.
+    - 'validation': rechecks eligibility for an existing roster entry (across Draft,
+      Published, or Finalised rosters) without treating the validated entry itself
+      as a conflict, while still blocking incompatible working assignments.
+
+    Evaluates:
+    1. Employee Active status
+    2. Active employee assignment matching the process, brand, and date range
+    3. Process operating calendar (effective process_rules & process_day_rules)
+    4. Employee weekday availability (explicit 'Available' required)
+    5. Approved leaves overlapping roster_date
+    6. Approved comp-off scheduled on roster_date (off_date)
+    7. Existing Working roster entries on roster_date in the target roster
+    8. Brand public holiday metadata (informational only; does not exclude)
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(process_id, int) or isinstance(process_id, bool) or process_id <= 0:
+        raise ValueError("process_id must be a positive integer.")
+    if roster_id is not None and (
+        not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0
+    ):
+        raise ValueError("roster_id must be a positive integer when provided.")
+    if preferred_assignment_id is not None and (
+        not isinstance(preferred_assignment_id, int)
+        or isinstance(preferred_assignment_id, bool)
+        or preferred_assignment_id <= 0
+    ):
+        raise ValueError("preferred_assignment_id must be a positive integer when provided.")
+
+    normalized_mode = _normalize_status(check_mode)
+    if normalized_mode not in VALID_CHECK_MODES:
+        raise ValueError(
+            f"Invalid check_mode '{check_mode}'. Expected one of: allocation, validation."
+        )
+    if exclude_entry_id is not None:
+        if (
+            not isinstance(exclude_entry_id, int)
+            or isinstance(exclude_entry_id, bool)
+            or exclude_entry_id <= 0
+        ):
+            raise ValueError("exclude_entry_id must be a positive integer when provided.")
+        if normalized_mode != "validation":
+            raise ValueError("exclude_entry_id can only be provided when check_mode is 'validation'.")
+
+    parsed_date = _parse_roster_date(roster_date)
+    pg_weekday = _to_postgres_weekday(parsed_date)
+
+    try:
+        process = _get_process(db, process_id)
+        resolved_roster_id = _resolve_target_roster_id(
+            db, parsed_date, roster_id, normalized_mode
+        )
+        excluded_entry_row: dict[str, Any] | None = None
+        if exclude_entry_id is not None:
+            excluded_entry_row = _validate_excluded_entry_context(
+                db,
+                exclude_entry_id,
+                resolved_roster_id=resolved_roster_id,
+                parsed_date=parsed_date,
+                process_id=process["process_id"],
+                preferred_assignment_id=preferred_assignment_id,
+            )
+        operating_info = _get_process_operating_info(
+            db, process, parsed_date, pg_weekday
+        )
+        holiday_info = _get_public_holiday_info(
+            db, brand_id=process["brand_id"], roster_date=parsed_date
+        )
+        process_operational = operating_info["process_operational"]
+        required_staff = operating_info["required_staff"]
+
+        employees = _get_all_employees(db)
+        assignments_by_emp = _get_assignments_by_employee(
+            db, process_id=process["process_id"], brand_id=process["brand_id"]
+        )
+        working_entries_by_emp = _get_working_roster_entries_by_employee(
+            db,
+            roster_date=parsed_date,
+            target_roster_id=resolved_roster_id,
+            exclude_entry_id=exclude_entry_id,
+        )
+
+        # Fetch availability, leave, and comp-off lookups only when the process is operational.
+        availability_by_emp: dict[int, str] = {}
+        approved_leave_emp_ids: set[int] = set()
+        approved_comp_off_emp_ids: set[int] = set()
+        if process_operational:
+            availability_by_emp = _get_availability_by_employee(
+                db, day_of_week=pg_weekday, roster_date=parsed_date
+            )
+            approved_leave_emp_ids = _get_approved_leave_employee_ids(db, parsed_date)
+            approved_comp_off_emp_ids = _get_approved_comp_off_employee_ids(
+                db, parsed_date
+            )
+
+        eligible_employees: list[dict[str, Any]] = []
+        excluded_employees: list[dict[str, Any]] = []
+        seen_employee_ids: set[int] = set()
+
+        for employee in employees:
+            emp_id = employee["employee_id"]
+            if emp_id in seen_employee_ids:
+                continue
+            seen_employee_ids.add(emp_id)
+
+            # 1. Employee status check
+            emp_status = _normalize_status(employee.get("status"))
+            if emp_status != "active":
+                excluded_employees.append(
+                    _build_excluded_entry(employee, "Employee is inactive")
+                )
+                continue
+
+            # 2. Employee assignment check (process, brand, and date window)
+            emp_assignments = assignments_by_emp.get(emp_id, [])
+            emp_working_entries = working_entries_by_emp.get(emp_id, [])
+            preferred_assignment_ids: set[int] | None = None
+            if preferred_assignment_id is not None:
+                preferred_assignment_ids = {preferred_assignment_id}
+            elif excluded_entry_row is not None and emp_id == int(excluded_entry_row["employee_id"]):
+                preferred_assignment_ids = {int(excluded_entry_row["assignment_id"])}
+            valid_assignment, assignment_error = _select_valid_assignment(
+                emp_assignments,
+                parsed_date,
+                preferred_assignment_ids,
+            )
+            if valid_assignment is None:
+                excluded_employees.append(
+                    _build_excluded_entry(employee, assignment_error)
+                )
+                continue
+
+            # 3. Process operating calendar check
+            if not process_operational:
+                excluded_employees.append(
+                    _build_excluded_entry(employee, "Process is not operational")
+                )
+                continue
+
+            # 4. Employee availability check (explicit 'Available' required)
+            availability_type = availability_by_emp.get(emp_id)
+            normalized_availability = _normalize_status(availability_type)
+            if not normalized_availability:
+                excluded_employees.append(
+                    _build_excluded_entry(
+                        employee, "Employee has no availability record"
+                    )
+                )
+                continue
+            if normalized_availability == "weekly off":
+                excluded_employees.append(
+                    _build_excluded_entry(employee, "Employee has a weekly off")
+                )
+                continue
+            if normalized_availability != "available":
+                excluded_employees.append(
+                    _build_excluded_entry(
+                        employee, "Employee has no availability record"
+                    )
+                )
+                continue
+
+            # 5. Approved leave check
+            if emp_id in approved_leave_emp_ids:
+                excluded_employees.append(
+                    _build_excluded_entry(employee, "Employee is on approved leave")
+                )
+                continue
+
+            # 6. Approved comp-off check (scheduled off_date matches roster_date)
+            if emp_id in approved_comp_off_emp_ids:
+                excluded_employees.append(
+                    _build_excluded_entry(employee, "Employee has an approved comp-off")
+                )
+                continue
+
+            # 7. Existing roster entries check.
+            # Shift-overlap support (checking shift_start/shift_end intervals) will be
+            # introduced later when multiple shifts per day are supported; for now we
+            # enforce one working assignment per employee per day.
+            selected_assignment_id = valid_assignment["assignment_id"]
+            if _has_existing_working_conflict(
+                existing_entries=emp_working_entries,
+                selected_assignment_id=selected_assignment_id,
+                check_mode=normalized_mode,
+                exclude_entry_id=exclude_entry_id,
+            ):
+                excluded_employees.append(
+                    _build_excluded_entry(
+                        employee, "Employee is already scheduled on this date"
+                    )
+                )
+                continue
+
+            eligible_employees.append(
+                {
+                    "employee_id": emp_id,
+                    "employee_code": employee["employee_code"],
+                    "full_name": employee["full_name"],
+                    "assignment_id": selected_assignment_id,
+                }
+            )
+
+        return {
+            "process_id": process["process_id"],
+            "roster_id": resolved_roster_id,
+            "roster_date": parsed_date.isoformat(),
+            "check_mode": normalized_mode,
+            "required_staff": required_staff,
+            "eligible_count": len(eligible_employees),
+            "eligible_employees": eligible_employees,
+            "excluded_employees": excluded_employees,
+            "process_operational": process_operational,
+            "is_public_holiday": holiday_info["is_public_holiday"],
+            "holiday_name": holiday_info["holiday_name"],
+            "message": operating_info["message"],
+        }
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        ValueError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Database error checking eligibility for process_id=%s roster_id=%s roster_date=%s",
+            process_id,
+            roster_id,
+            parsed_date.isoformat(),
+        )
+        raise RuntimeError(
+            "Failed to query employee eligibility from the database."
+        ) from exc
+
+
+def _fetch_roster_entry_with_context(db: Session, entry_id: int) -> dict[str, Any]:
+    """Fetch a roster_entries record together with referenced roster, employee, assignment, process, and brand."""
+    row = (
+        db.execute(
+            text(
+                """
+                SELECT re.entry_id,
+                       re.roster_id,
+                       re.employee_id,
+                       re.assignment_id,
+                       re.roster_date,
+                       re.schedule_status,
+                       e.employee_id        AS existing_employee_id,
+                       ea.assignment_id     AS existing_assignment_id,
+                       ea.employee_id       AS assignment_employee_id,
+                       ea.brand_id          AS assignment_brand_id,
+                       ea.process_id        AS assignment_process_id,
+                       ea.start_date        AS assignment_start_date,
+                       ea.end_date          AS assignment_end_date,
+                       ea.status            AS assignment_status,
+                       p.process_id         AS existing_process_id,
+                       p.brand_id           AS process_brand_id,
+                       p.process_code       AS process_code,
+                       p.process_name       AS process_name,
+                       p.status             AS process_status,
+                       b.brand_id           AS existing_brand_id,
+                       r.roster_id          AS existing_roster_id,
+                       r.month              AS roster_month,
+                       r.year               AS roster_year,
+                       r.status             AS roster_status
+                FROM roster_entries re
+                LEFT JOIN employees e ON e.employee_id = re.employee_id
+                LEFT JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
+                LEFT JOIN processes p ON p.process_id = ea.process_id
+                LEFT JOIN brands b ON b.brand_id = p.brand_id
+                LEFT JOIN rosters r ON r.roster_id = re.roster_id
+                WHERE re.entry_id = :entry_id
+                """
+            ),
+            {"entry_id": entry_id},
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        raise RosterEntryNotFoundError(
+            f"Roster entry with ID {entry_id} was not found."
+        )
+    return dict(row)
+
+
+def _validate_entry_consistency(
+    entry_row: dict[str, Any],
+    expected_roster_id: int | None,
+    parsed_expected_date: date | None,
+    expected_process_id: int | None,
+) -> str | None:
+    """
+    Verify structural and relational consistency of a roster entry before eligibility checks.
+    Returns an error string if inconsistent, or None when consistent.
+    """
+    entry_id = int(entry_row["entry_id"])
+    entry_date: date = entry_row["roster_date"]
+
+    if entry_row["existing_roster_id"] is None:
+        return f"Invalid roster entry {entry_id}: referenced roster {entry_row['roster_id']} does not exist."
+
+    roster_status = _normalize_status(entry_row.get("roster_status"))
+    if roster_status == "archived":
+        return f"Invalid roster entry {entry_id}: roster {entry_row['roster_id']} is Archived."
+    if roster_status not in {"draft", "published", "finalised"}:
+        return (
+            f"Invalid roster entry {entry_id}: roster {entry_row['roster_id']} "
+            f"has unsupported status '{entry_row.get('roster_status')}'."
+        )
+
+    roster_month = int(entry_row["roster_month"])
+    roster_year = int(entry_row["roster_year"])
+    if entry_date.month != roster_month or entry_date.year != roster_year:
+        return (
+            f"Invalid roster entry {entry_id}: entry date {entry_date.isoformat()} "
+            f"does not match roster month/year ({roster_year:04d}-{roster_month:02d})."
+        )
+
+    if expected_roster_id is not None and int(entry_row["roster_id"]) != expected_roster_id:
+        return (
+            f"Invalid roster entry {entry_id}: belongs to roster {entry_row['roster_id']}, "
+            f"expected roster {expected_roster_id}."
+        )
+
+    if parsed_expected_date is not None and entry_date != parsed_expected_date:
+        return (
+            f"Invalid roster entry {entry_id}: entry date {entry_date.isoformat()} "
+            f"does not match requested date {parsed_expected_date.isoformat()}."
+        )
+
+    if entry_row["existing_employee_id"] is None:
+        return f"Invalid roster entry {entry_id}: referenced employee {entry_row['employee_id']} does not exist."
+
+    if entry_row["existing_assignment_id"] is None:
+        return f"Invalid roster entry {entry_id}: referenced assignment {entry_row['assignment_id']} does not exist."
+
+    if int(entry_row["assignment_employee_id"]) != int(entry_row["employee_id"]):
+        return (
+            f"Invalid roster entry {entry_id}: assignment {entry_row['assignment_id']} "
+            f"belongs to employee {entry_row['assignment_employee_id']}, not employee {entry_row['employee_id']}."
+        )
+
+    if (
+        entry_row["existing_process_id"] is None
+        or entry_row["existing_brand_id"] is None
+        or int(entry_row["assignment_brand_id"]) != int(entry_row["process_brand_id"])
+    ):
+        return (
+            f"Invalid roster entry {entry_id}: assignment {entry_row['assignment_id']} "
+            "does not belong to a valid process and matching brand."
+        )
+
+    if (
+        expected_process_id is not None
+        and int(entry_row["assignment_process_id"]) != expected_process_id
+    ):
+        return (
+            f"Invalid roster entry {entry_id}: assignment belongs to process "
+            f"{entry_row['assignment_process_id']}, expected process {expected_process_id}."
+        )
+
+    assign_start = entry_row.get("assignment_start_date")
+    assign_end = entry_row.get("assignment_end_date")
+    if assign_start is None or assign_start > entry_date or (
+        assign_end is not None and assign_end < entry_date
+    ):
+        return (
+            f"Invalid roster entry {entry_id}: assignment {entry_row['assignment_id']} "
+            f"is not valid on date {entry_date.isoformat()}."
+        )
+
+    schedule_status = entry_row.get("schedule_status")
+    if _normalize_status(schedule_status) not in VALID_SCHEDULE_STATUS_MAP:
+        return (
+            f"Invalid roster entry {entry_id}: unsupported schedule_status '{schedule_status}'."
+        )
+
+    return None
+
+
+def _build_entry_validation_result(
+    entry_row: dict[str, Any],
+    *,
+    process_id: int | None,
+    roster_date_iso: str,
+    schedule_status: str | None,
+    is_working_entry: bool,
+    is_valid: bool,
+    is_eligible: bool,
+    validation_status: str,
+    exclusion_reason: str | None,
+    process_operational: bool,
+    is_public_holiday: bool,
+    holiday_name: str | None,
+    message: str,
+) -> dict[str, Any]:
+    """Build a consistent response payload for validate_roster_entry_eligibility."""
+    return {
+        "entry_id": int(entry_row["entry_id"]),
+        "roster_id": int(entry_row["roster_id"]),
+        "employee_id": int(entry_row["employee_id"]),
+        "assignment_id": int(entry_row["assignment_id"]),
+        "process_id": process_id,
+        "roster_date": roster_date_iso,
+        "schedule_status": schedule_status,
+        "is_working_entry": is_working_entry,
+        "is_valid": is_valid,
+        "is_eligible": is_eligible,
+        "validation_status": validation_status,
+        "exclusion_reason": exclusion_reason,
+        "process_operational": process_operational,
+        "is_public_holiday": is_public_holiday,
+        "holiday_name": holiday_name,
+        "message": message,
+    }
+
+
+def _validate_non_working_entry(
+    db: Session,
+    entry_row: dict[str, Any],
+    canonical_schedule_status: str,
+    operating_info: dict[str, Any],
+    holiday_info: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Validate a non-working roster entry against its backing scheduling condition:
+    - Weekly Off: effective 'Weekly Off' availability record on entry date
+    - Leave: Approved leave covering entry date
+    - Comp-Off: Approved comp-off with off_date equal to entry date
+    - Public Holiday Off: process brand has a public holiday on entry date
+    """
+    entry_date: date = entry_row["roster_date"]
+    emp_id = int(entry_row["employee_id"])
+    process_id = int(entry_row["assignment_process_id"])
+    pg_weekday = _to_postgres_weekday(entry_date)
+    normalized_status = _normalize_status(canonical_schedule_status)
+
+    invalid_reason: str | None = None
+    if normalized_status == "weekly off":
+        availability_by_emp = _get_availability_by_employee(
+            db, day_of_week=pg_weekday, roster_date=entry_date
+        )
+        availability_type = availability_by_emp.get(emp_id)
+        normalized_availability = _normalize_status(availability_type)
+        if not normalized_availability:
+            invalid_reason = (
+                "Employee has no effective Weekly Off availability record for this date"
+            )
+        elif normalized_availability != "weekly off":
+            invalid_reason = (
+                f"Employee availability on this date is '{availability_type}', not Weekly Off"
+            )
+    elif normalized_status == "leave":
+        approved_leave_emp_ids = _get_approved_leave_employee_ids(db, entry_date)
+        if emp_id not in approved_leave_emp_ids:
+            invalid_reason = (
+                "Employee does not have an Approved leave covering this date"
+            )
+    elif normalized_status == "comp-off":
+        approved_comp_off_emp_ids = _get_approved_comp_off_employee_ids(db, entry_date)
+        if emp_id not in approved_comp_off_emp_ids:
+            invalid_reason = (
+                "Employee does not have an Approved comp-off scheduled on this date"
+            )
+    elif normalized_status == "public holiday off":
+        if not holiday_info["is_public_holiday"]:
+            invalid_reason = "Date is not a public holiday for this process brand"
+
+    if invalid_reason is not None:
+        return _build_entry_validation_result(
+            entry_row,
+            process_id=process_id,
+            roster_date_iso=entry_date.isoformat(),
+            schedule_status=canonical_schedule_status,
+            is_working_entry=False,
+            is_valid=False,
+            is_eligible=False,
+            validation_status="Invalid",
+            exclusion_reason=invalid_reason,
+            process_operational=operating_info["process_operational"],
+            is_public_holiday=holiday_info["is_public_holiday"],
+            holiday_name=holiday_info["holiday_name"],
+            message=f"Invalid non-working entry ({canonical_schedule_status}): {invalid_reason}.",
+        )
+
+    return _build_entry_validation_result(
+        entry_row,
+        process_id=process_id,
+        roster_date_iso=entry_date.isoformat(),
+        schedule_status=canonical_schedule_status,
+        is_working_entry=False,
+        is_valid=True,
+        is_eligible=False,
+        validation_status="Non-Working",
+        exclusion_reason=f"Entry is non-working ({canonical_schedule_status})",
+        process_operational=operating_info["process_operational"],
+        is_public_holiday=holiday_info["is_public_holiday"],
+        holiday_name=holiday_info["holiday_name"],
+        message=(
+            f"Entry is a valid non-working '{canonical_schedule_status}' entry; "
+            "working-assignment eligibility validation was not applied."
+        ),
+    )
+
+
+def validate_roster_entry_eligibility(
+    db: Session,
+    entry_id: int,
+    expected_roster_id: int | None = None,
+    expected_roster_date: date | datetime | str | None = None,
+    expected_process_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Validate an existing roster_entries record.
+
+    - Performs consistency checks (employee exists, assignment exists and belongs to the
+      same employee, valid process/brand match, non-archived roster and date consistency).
+    - Validates non-working statuses (Weekly Off, Leave, Comp-Off, Public Holiday Off)
+      against their underlying scheduling conditions without running working-eligibility checks.
+    - For Working entries, validates the exact (employee_id, assignment_id) pair without
+      treating the entry itself as a self-conflict, while detecting incompatible working
+      assignments on the same date.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(entry_id, int) or isinstance(entry_id, bool) or entry_id <= 0:
+        raise ValueError("entry_id must be a positive integer.")
+    if expected_roster_id is not None and (
+        not isinstance(expected_roster_id, int)
+        or isinstance(expected_roster_id, bool)
+        or expected_roster_id <= 0
+    ):
+        raise ValueError("expected_roster_id must be a positive integer when provided.")
+    if expected_process_id is not None and (
+        not isinstance(expected_process_id, int)
+        or isinstance(expected_process_id, bool)
+        or expected_process_id <= 0
+    ):
+        raise ValueError("expected_process_id must be a positive integer when provided.")
+
+    parsed_expected_date = (
+        _parse_roster_date(expected_roster_date)
+        if expected_roster_date is not None
+        else None
+    )
+
+    try:
+        entry_row = _fetch_roster_entry_with_context(db, entry_id)
+        entry_date: date = entry_row["roster_date"]
+        emp_id = int(entry_row["employee_id"])
+        entry_assignment_id = int(entry_row["assignment_id"])
+        roster_id = int(entry_row["roster_id"])
+        process_id = (
+            int(entry_row["assignment_process_id"])
+            if entry_row["assignment_process_id"] is not None
+            else None
+        )
+        raw_schedule_status = entry_row["schedule_status"]
+        normalized_schedule_status = _normalize_status(raw_schedule_status)
+        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(
+            normalized_schedule_status, raw_schedule_status
+        )
+        is_working_entry = normalized_schedule_status == "working"
+
+        consistency_error = _validate_entry_consistency(
+            entry_row=entry_row,
+            expected_roster_id=expected_roster_id,
+            parsed_expected_date=parsed_expected_date,
+            expected_process_id=expected_process_id,
+        )
+        if consistency_error is not None:
+            return _build_entry_validation_result(
+                entry_row,
+                process_id=process_id,
+                roster_date_iso=entry_date.isoformat(),
+                schedule_status=canonical_schedule_status,
+                is_working_entry=is_working_entry,
+                is_valid=False,
+                is_eligible=False,
+                validation_status="Invalid",
+                exclusion_reason=consistency_error,
+                process_operational=False,
+                is_public_holiday=False,
+                holiday_name=None,
+                message=consistency_error,
+            )
+
+        assert process_id is not None
+        brand_id = int(entry_row["process_brand_id"])
+        pg_weekday = _to_postgres_weekday(entry_date)
+        process_info = {
+            "process_id": process_id,
+            "brand_id": brand_id,
+            "process_code": entry_row["process_code"],
+            "process_name": entry_row["process_name"],
+            "status": entry_row["process_status"],
+        }
+        operating_info = _get_process_operating_info(
+            db, process_info, entry_date, pg_weekday
+        )
+        holiday_info = _get_public_holiday_info(
+            db, brand_id=brand_id, roster_date=entry_date
+        )
+
+        # Non-working entries undergo status-specific validation and never run
+        # working-assignment eligibility checks.
+        if not is_working_entry:
+            return _validate_non_working_entry(
+                db=db,
+                entry_row=entry_row,
+                canonical_schedule_status=canonical_schedule_status,
+                operating_info=operating_info,
+                holiday_info=holiday_info,
+            )
+
+        # Verify the exact assignment referenced by the Working entry is Active
+        # so eligibility cannot silently pass via a different assignment for the same employee.
+        assignment_status = _normalize_status(entry_row.get("assignment_status"))
+        if assignment_status != "active":
+            reason = "Employee assignment is not active"
+            return _build_entry_validation_result(
+                entry_row,
+                process_id=process_id,
+                roster_date_iso=entry_date.isoformat(),
+                schedule_status=canonical_schedule_status,
+                is_working_entry=True,
+                is_valid=False,
+                is_eligible=False,
+                validation_status="Ineligible",
+                exclusion_reason=reason,
+                process_operational=operating_info["process_operational"],
+                is_public_holiday=holiday_info["is_public_holiday"],
+                holiday_name=holiday_info["holiday_name"],
+                message=f"Working entry failed eligibility validation: {reason}.",
+            )
+
+        eligibility_report = get_eligible_employees(
+            db=db,
+            process_id=process_id,
+            roster_date=entry_date,
+            roster_id=roster_id,
+            check_mode="validation",
+            exclude_entry_id=int(entry_row["entry_id"]),
+            preferred_assignment_id=entry_assignment_id,
+        )
+
+        # Match BOTH employee_id AND the exact assignment_id used in the roster entry.
+        exact_eligible_match = next(
+            (
+                item
+                for item in eligibility_report["eligible_employees"]
+                if item["employee_id"] == emp_id
+                and item["assignment_id"] == entry_assignment_id
+            ),
+            None,
+        )
+        excluded_match = next(
+            (
+                item
+                for item in eligibility_report["excluded_employees"]
+                if item["employee_id"] == emp_id
+            ),
+            None,
+        )
+
+        if exact_eligible_match is not None:
+            return _build_entry_validation_result(
+                entry_row,
+                process_id=process_id,
+                roster_date_iso=eligibility_report["roster_date"],
+                schedule_status=canonical_schedule_status,
+                is_working_entry=True,
+                is_valid=True,
+                is_eligible=True,
+                validation_status="Eligible",
+                exclusion_reason=None,
+                process_operational=eligibility_report["process_operational"],
+                is_public_holiday=eligibility_report["is_public_holiday"],
+                holiday_name=eligibility_report["holiday_name"],
+                message="Working entry passed eligibility validation.",
+            )
+
+        exclusion_reason = (
+            excluded_match["exclusion_reason"]
+            if excluded_match is not None
+            else "Roster entry assignment does not match an eligible assignment for this employee"
+        )
+        return _build_entry_validation_result(
+            entry_row,
+            process_id=process_id,
+            roster_date_iso=eligibility_report["roster_date"],
+            schedule_status=canonical_schedule_status,
+            is_working_entry=True,
+            is_valid=False,
+            is_eligible=False,
+            validation_status="Ineligible",
+            exclusion_reason=exclusion_reason,
+            process_operational=eligibility_report["process_operational"],
+            is_public_holiday=eligibility_report["is_public_holiday"],
+            holiday_name=eligibility_report["holiday_name"],
+            message=f"Working entry failed eligibility validation: {exclusion_reason}.",
+        )
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        ValueError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Database error validating eligibility for entry_id=%s", entry_id
+        )
+        raise RuntimeError(
+            "Failed to validate roster entry eligibility from the database."
+        ) from exc
+
+
+def get_required_staff(
+    db: Session,
+    process_id: int,
+    roster_date: date | datetime | str,
+) -> dict[str, Any]:
+    """
+    Calculate the required number of employees for a process on a given date.
+
+    Uses PostgreSQL weekday mapping (Sunday=0 .. Saturday=6) against the
+    most recently effective process_rules row and its corresponding
+    process_day_rules record.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(process_id, int) or isinstance(process_id, bool) or process_id <= 0:
+        raise ValueError("process_id must be a positive integer.")
+
+    parsed_date = _parse_roster_date(roster_date)
+    pg_weekday = _to_postgres_weekday(parsed_date)
+
+    try:
+        process = _get_process(db, process_id)
+        operating_info = _get_process_operating_info(
+            db, process, parsed_date, pg_weekday
+        )
+        return {
+            "process_id": int(process["process_id"]),
+            "roster_date": parsed_date.isoformat(),
+            "rule_id": operating_info["rule_id"],
+            "day_rule_id": operating_info["day_rule_id"],
+            "process_operational": operating_info["process_operational"],
+            "required_staff": operating_info["required_staff"],
+            "message": operating_info["message"],
+        }
+    except (ProcessNotFoundError, ValueError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Database error calculating required staff for process_id=%s roster_date=%s",
+            process_id,
+            parsed_date.isoformat(),
+        )
+        raise RuntimeError(
+            "Failed to calculate required staff from the database."
+        ) from exc

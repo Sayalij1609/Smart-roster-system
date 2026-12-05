@@ -1,10 +1,13 @@
 from fastapi import FastAPI
 from sqlalchemy import text
 from app.database import engine
+from app.routes.roster_routes import router as roster_router
 
 app = FastAPI(
     title="Smart Roster Management System"
 )
+
+app.include_router(roster_router)
 
 
 @app.get("/")

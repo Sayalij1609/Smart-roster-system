@@ -1,8 +1,9 @@
-from datetime import date, datetime
+from collections import deque
+from datetime import date, datetime, timedelta
 import logging
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -1488,4 +1489,496 @@ def get_required_staff(
         )
         raise RuntimeError(
             "Failed to calculate required staff from the database."
+        ) from exc
+
+
+# =============================================================================
+# Module 3: Global Employee Allocation and Fairness
+# =============================================================================
+
+
+def _get_operational_processes_for_date(
+    db: Session,
+    parsed_date: date,
+) -> list[dict[str, Any]]:
+    """
+    Fetch all processes ordered by process_id and return those operational on
+    parsed_date using Module 2 (get_required_staff).
+    """
+    process_rows = (
+        db.execute(
+            text(
+                """
+                SELECT process_id, brand_id, process_code, process_name, status
+                FROM processes
+                ORDER BY process_id ASC
+                """
+            )
+        )
+        .mappings()
+        .all()
+    )
+
+    operational_processes: list[dict[str, Any]] = []
+    for row in process_rows:
+        process_id = int(row["process_id"])
+        staff_info = get_required_staff(
+            db=db,
+            process_id=process_id,
+            roster_date=parsed_date,
+        )
+        if staff_info["process_operational"]:
+            operational_processes.append(
+                {
+                    "process_id": process_id,
+                    "process_name": row["process_name"],
+                    "required_staff": int(staff_info["required_staff"]),
+                }
+            )
+    return operational_processes
+
+
+def _get_process_allocation_data(
+    db: Session,
+    operational_processes: list[dict[str, Any]],
+    parsed_date: date,
+    resolved_roster_id: int,
+) -> list[dict[str, Any]]:
+    """
+    Gather Module 1 eligibility data for each operational process on parsed_date
+    against the already-resolved Draft roster_id.
+    """
+    process_data_list: list[dict[str, Any]] = []
+
+    for proc in operational_processes:
+        eligibility = get_eligible_employees(
+            db=db,
+            process_id=proc["process_id"],
+            roster_date=parsed_date,
+            roster_id=resolved_roster_id,
+            check_mode="allocation",
+        )
+
+        eligible_employees = eligibility["eligible_employees"]
+        assignment_by_emp: dict[int, int] = {}
+        name_by_emp: dict[int, str] = {}
+        for emp in eligible_employees:
+            if emp.get("employee_id") is None or emp.get("assignment_id") is None:
+                raise ValueError(
+                    f"Inconsistent eligibility data for process {proc['process_id']} on {parsed_date.isoformat()}."
+                )
+            emp_id = int(emp["employee_id"])
+            assignment_by_emp[emp_id] = int(emp["assignment_id"])
+            name_by_emp[emp_id] = str(emp["full_name"])
+
+        process_data_list.append(
+            {
+                "process_id": proc["process_id"],
+                "process_name": proc["process_name"],
+                "required_staff": int(proc["required_staff"]),
+                "eligible_employees": eligible_employees,
+                "assignment_by_emp": assignment_by_emp,
+                "name_by_emp": name_by_emp,
+            }
+        )
+
+    return process_data_list
+
+
+def _get_employee_workload_metrics(
+    db: Session,
+    parsed_date: date,
+    target_roster_id: int | None,
+) -> dict[int, dict[str, Any]]:
+    """
+    Compute per-employee workload history up to parsed_date without modifying DB state.
+
+    Roster version selection rule for workload history:
+    - Target month (parsed_date.year, parsed_date.month): uses strictly target_roster_id
+      (the active Draft roster being allocated) so abandoned/older versions of the same
+      month are never mixed in.
+    - Earlier months: selects at most one non-Archived roster per (year, month),
+      preferring Finalised > Published > latest Draft version.
+    - Only entries with schedule_status = 'Working' strictly before parsed_date
+      (re.roster_date < :roster_date) are counted, deduplicated per
+      (employee_id, roster_date), so future assignments in the month never
+      affect current-day fairness.
+    """
+    prior_roster_rows = db.execute(
+        text(
+            """
+            SELECT DISTINCT ON (year, month) roster_id
+            FROM rosters
+            WHERE (year < :target_year OR (year = :target_year AND month < :target_month))
+              AND LOWER(TRIM(COALESCE(status, 'Draft'))) <> 'archived'
+            ORDER BY year ASC,
+                     month ASC,
+                     CASE LOWER(TRIM(COALESCE(status, 'Draft')))
+                         WHEN 'finalised' THEN 1
+                         WHEN 'published' THEN 2
+                         ELSE 3
+                     END ASC,
+                     version DESC,
+                     roster_id DESC
+            """
+        ),
+        {
+            "target_year": parsed_date.year,
+            "target_month": parsed_date.month,
+        },
+    ).scalars()
+
+    history_roster_ids = list(prior_roster_rows.all())
+    if target_roster_id is not None and target_roster_id not in history_roster_ids:
+        history_roster_ids.append(target_roster_id)
+
+    if not history_roster_ids:
+        return {}
+
+    query = text(
+        """
+        SELECT DISTINCT re.employee_id, re.roster_date, re.roster_id
+        FROM roster_entries re
+        INNER JOIN rosters r ON r.roster_id = re.roster_id
+        WHERE re.roster_id IN :roster_ids
+          AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
+          AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
+          AND re.roster_date < :roster_date
+        """
+    ).bindparams(bindparam("roster_ids", expanding=True))
+
+    rows = db.execute(
+        query,
+        {
+            "roster_ids": history_roster_ids,
+            "roster_date": parsed_date,
+        },
+    ).mappings().all()
+
+    monthly_dates_by_emp: dict[int, set[date]] = {}
+    prior_dates_by_emp: dict[int, set[date]] = {}
+    for row in rows:
+        emp_id = int(row["employee_id"])
+        entry_date: date = row["roster_date"]
+        entry_roster_id = int(row["roster_id"])
+
+        if (
+            target_roster_id is not None
+            and entry_roster_id == target_roster_id
+            and entry_date.year == parsed_date.year
+            and entry_date.month == parsed_date.month
+        ):
+            monthly_dates_by_emp.setdefault(emp_id, set()).add(entry_date)
+
+        if entry_date < parsed_date:
+            prior_dates_by_emp.setdefault(emp_id, set()).add(entry_date)
+
+    metrics_by_emp: dict[int, dict[str, Any]] = {}
+    all_emp_ids = set(monthly_dates_by_emp.keys()) | set(prior_dates_by_emp.keys())
+    for emp_id in all_emp_ids:
+        monthly_days = len(monthly_dates_by_emp.get(emp_id, set()))
+        prior_dates = prior_dates_by_emp.get(emp_id, set())
+
+        consecutive_days = 0
+        cursor = parsed_date - timedelta(days=1)
+        while cursor in prior_dates:
+            consecutive_days += 1
+            cursor -= timedelta(days=1)
+
+        last_working_date = max(prior_dates) if prior_dates else None
+        metrics_by_emp[emp_id] = {
+            "monthly_working_days": monthly_days,
+            "consecutive_working_days": consecutive_days,
+            "last_working_date": last_working_date,
+        }
+
+    return metrics_by_emp
+
+
+def _calculate_process_priority(
+    process_data: dict[str, Any],
+) -> tuple[int, int, int]:
+    """
+    Order processes with the least staffing flexibility first:
+    1. Lowest staffing flexibility gap (eligible_count - required_staff)
+    2. Lowest eligible employee count
+    3. Lowest process_id as the final deterministic tie-breaker
+    """
+    eligible_count = len(process_data["eligible_employees"])
+    required_staff = int(process_data["required_staff"])
+    flexibility_gap = eligible_count - required_staff
+    return (
+        flexibility_gap,
+        eligible_count,
+        int(process_data["process_id"]),
+    )
+
+
+def _calculate_employee_fairness(
+    employee_id: int,
+    workload_metrics: dict[int, dict[str, Any]],
+) -> tuple[int, int, date, int]:
+    """
+    Compute lexicographical fairness key for an employee:
+    1. Fewer monthly Working days
+    2. Fewer consecutive Working days immediately before roster_date
+    3. Earlier last Working date (employees with no history sort first via date.min)
+    4. Lower employee_id
+    """
+    metrics = workload_metrics.get(employee_id)
+    if metrics is None:
+        return (0, 0, date.min, employee_id)
+
+    last_date = metrics["last_working_date"]
+    return (
+        int(metrics["monthly_working_days"]),
+        int(metrics["consecutive_working_days"]),
+        last_date if last_date is not None else date.min,
+        employee_id,
+    )
+
+
+def _select_employees_for_process(
+    process_data_list: list[dict[str, Any]],
+    workload_metrics: dict[int, dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    """
+    Compute a global maximum-cardinality matching between process staffing slots
+    and eligible employees using BFS augmenting paths.
+
+    Slots are processed in constrained-process priority order, and candidate
+    employees are explored and selected in lexicographical fairness order so
+    each step matches the fairest reachable unmatched employee while allowing
+    reassignment through augmenting paths to prevent avoidable shortages.
+    """
+    prioritized_processes = sorted(
+        process_data_list,
+        key=_calculate_process_priority,
+    )
+
+    slots: list[dict[str, Any]] = []
+    employee_fairness: dict[int, tuple[int, int, date, int]] = {}
+    slot_candidates: list[list[int]] = []
+
+    for proc in prioritized_processes:
+        req = int(proc["required_staff"])
+        if req <= 0:
+            continue
+
+        proc_emp_ids: list[int] = []
+        for emp in proc["eligible_employees"]:
+            emp_id = int(emp["employee_id"])
+            if emp_id not in employee_fairness:
+                employee_fairness[emp_id] = _calculate_employee_fairness(
+                    emp_id, workload_metrics
+                )
+            proc_emp_ids.append(emp_id)
+
+        proc_emp_ids.sort(key=lambda eid: employee_fairness[eid])
+        for _ in range(req):
+            slots.append(proc)
+            slot_candidates.append(proc_emp_ids)
+
+    matched_slot_to_emp: dict[int, int] = {}
+    matched_emp_to_slot: dict[int, int] = {}
+
+    # Find an augmenting path for each slot via BFS, picking the reachable unmatched
+    # employee with the best (lowest) fairness rank so max cardinality, process
+    # priority, and fairness are all respected deterministically.
+    for start_slot in range(len(slots)):
+        queue: deque[int] = deque([start_slot])
+        parent_slot: dict[int, int | None] = {start_slot: None}
+        via_emp: dict[int, int] = {}
+        best_terminal: tuple[tuple[int, int, date, int], int, int] | None = None
+
+        while queue:
+            curr_slot = queue.popleft()
+            for emp_id in slot_candidates[curr_slot]:
+                if emp_id not in matched_emp_to_slot:
+                    fairness_key = employee_fairness[emp_id]
+                    if best_terminal is None or fairness_key < best_terminal[0]:
+                        best_terminal = (fairness_key, emp_id, curr_slot)
+                else:
+                    next_slot = matched_emp_to_slot[emp_id]
+                    if next_slot not in parent_slot:
+                        parent_slot[next_slot] = curr_slot
+                        via_emp[next_slot] = emp_id
+                        queue.append(next_slot)
+
+        if best_terminal is not None:
+            _, target_emp, curr = best_terminal
+            while curr is not None:
+                matched_slot_to_emp[curr] = target_emp
+                matched_emp_to_slot[target_emp] = curr
+                if curr == start_slot:
+                    break
+                target_emp = via_emp[curr]
+                curr = parent_slot[curr]
+
+    assigned_by_process: dict[int, list[dict[str, Any]]] = {
+        proc["process_id"]: [] for proc in process_data_list
+    }
+    for slot_idx, emp_id in matched_slot_to_emp.items():
+        proc = slots[slot_idx]
+        proc_id = proc["process_id"]
+        assigned_by_process[proc_id].append(
+            {
+                "employee_id": emp_id,
+                "employee_name": proc["name_by_emp"][emp_id],
+                "assignment_id": proc["assignment_by_emp"][emp_id],
+            }
+        )
+
+    for proc_id, emp_list in assigned_by_process.items():
+        emp_list.sort(key=lambda item: employee_fairness[item["employee_id"]])
+
+    return assigned_by_process
+
+
+def _build_allocation_response(
+    parsed_date: date,
+    resolved_roster_id: int,
+    process_data_list: list[dict[str, Any]],
+    assigned_by_process: dict[int, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Assemble the final structured allocation response, summary, and shortages."""
+    allocations: list[dict[str, Any]] = []
+    shortages: list[dict[str, Any]] = []
+    assigned_employee_ids: set[int] = set()
+
+    total_required = 0
+    total_assigned = 0
+
+    for proc in sorted(process_data_list, key=lambda item: item["process_id"]):
+        proc_id = int(proc["process_id"])
+        req = int(proc["required_staff"])
+        assigned_employees = assigned_by_process.get(proc_id, [])
+        assigned_count = len(assigned_employees)
+        shortage = max(0, req - assigned_count)
+
+        total_required += req
+        total_assigned += assigned_count
+        for emp in assigned_employees:
+            assigned_employee_ids.add(int(emp["employee_id"]))
+
+        allocations.append(
+            {
+                "process_id": proc_id,
+                "process_name": proc["process_name"],
+                "required_staff": req,
+                "assigned_staff": assigned_count,
+                "shortage": shortage,
+                "assigned_employees": assigned_employees,
+            }
+        )
+
+        if shortage > 0:
+            shortages.append(
+                {
+                    "process_id": proc_id,
+                    "process_name": proc["process_name"],
+                    "required_staff": req,
+                    "assigned_staff": assigned_count,
+                    "shortage": shortage,
+                }
+            )
+
+    total_shortage = max(0, total_required - total_assigned)
+    if not allocations:
+        message = f"No operational processes found for {parsed_date.isoformat()}."
+    elif total_shortage > 0:
+        message = (
+            f"Allocation completed with a total staffing shortage of {total_shortage}."
+        )
+    else:
+        message = "Allocation completed successfully."
+
+    return {
+        "roster_id": resolved_roster_id,
+        "roster_date": parsed_date.isoformat(),
+        "summary": {
+            "total_processes": len(allocations),
+            "total_required_staff": total_required,
+            "total_assigned_staff": total_assigned,
+            "total_shortage": total_shortage,
+            "unique_employees_assigned": len(assigned_employee_ids),
+        },
+        "allocations": allocations,
+        "shortages": shortages,
+        "message": message,
+    }
+
+
+def allocate_employees_for_date(
+    db: Session,
+    roster_date: date | datetime | str,
+    roster_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Globally allocate eligible employees across all operational processes for a
+    single roster_date without modifying database records.
+
+    Combines Module 2 (required staffing), Module 1 (employee eligibility),
+    workload fairness ranking, and maximum-cardinality bipartite matching with
+    augmenting paths.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if roster_id is not None and (
+        not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0
+    ):
+        raise ValueError("roster_id must be a positive integer when provided.")
+
+    parsed_date = _parse_roster_date(roster_date)
+
+    try:
+        # Resolve and validate the target Draft roster upfront (even when no
+        # processes are operational) so allocation never runs without a valid Draft.
+        resolved_roster_id = _resolve_target_roster_id(
+            db, parsed_date, roster_id, "allocation"
+        )
+        assert resolved_roster_id is not None
+
+        operational_processes = _get_operational_processes_for_date(db, parsed_date)
+        if not operational_processes:
+            return _build_allocation_response(parsed_date, resolved_roster_id, [], {})
+
+        process_data_list = _get_process_allocation_data(
+            db,
+            operational_processes,
+            parsed_date,
+            resolved_roster_id=resolved_roster_id,
+        )
+        workload_metrics = _get_employee_workload_metrics(
+            db,
+            parsed_date,
+            target_roster_id=resolved_roster_id,
+        )
+        assigned_by_process = _select_employees_for_process(
+            process_data_list,
+            workload_metrics,
+        )
+        return _build_allocation_response(
+            parsed_date,
+            resolved_roster_id,
+            process_data_list,
+            assigned_by_process,
+        )
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        ValueError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Database error allocating employees for roster_date=%s roster_id=%s",
+            parsed_date.isoformat(),
+            roster_id,
+        )
+        raise RuntimeError(
+            "Failed to allocate employees for date from the database."
         ) from exc

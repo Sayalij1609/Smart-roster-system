@@ -1,6 +1,7 @@
 import calendar
 from collections import deque
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
+import json
 import logging
 from typing import Any
 
@@ -2607,25 +2608,24 @@ def validate_daily_roster(
 
     parsed_date = _parse_roster_date(roster_date)
     caller_had_transaction = db.in_transaction()
+    nested_entered = False
     nested_rolled_back = False
 
     try:
-        resolved_roster_id = _resolve_target_roster_id(
-            db, parsed_date, roster_id, "allocation"
-        )
-        assert resolved_roster_id is not None
-
-        daily_result = _validate_single_roster_day_engine(
-            db=db,
-            roster_id=resolved_roster_id,
-            parsed_date=parsed_date,
-        )
-
-        # Wrap all DML writes in a SAVEPOINT so any persistence error rolls back
-        # validation_runs + conflicts atomically without destroying caller state
-        # or leaving PostgreSQL in an aborted transaction.
         try:
             with db.begin_nested():
+                nested_entered = True
+                resolved_roster_id = _resolve_target_roster_id(
+                    db, parsed_date, roster_id, "allocation"
+                )
+                assert resolved_roster_id is not None
+
+                daily_result = _validate_single_roster_day_engine(
+                    db=db,
+                    roster_id=resolved_roster_id,
+                    parsed_date=parsed_date,
+                )
+
                 run_row = (
                     db.execute(
                         text(
@@ -2739,10 +2739,12 @@ def validate_daily_roster(
                         }
                     )
         except Exception:
-            nested_rolled_back = True
+            if nested_entered:
+                nested_rolled_back = True
             raise
 
-        db.commit()
+        if not caller_had_transaction:
+            db.commit()
 
         return {
             "validation_id": validation_id,
@@ -2785,6 +2787,771 @@ def validate_daily_roster(
         )
         raise RuntimeError(
             "Failed to validate daily roster in the database."
+        ) from exc
+    except Exception:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+
+
+def validate_monthly_roster(
+    db: Session,
+    roster_id: int,
+    validated_by: str | None = None,
+) -> dict[str, Any]:
+    """
+    Validate all calendar days of a Draft roster's month using the common
+    _validate_single_roster_day_engine() and persist a single MONTHLY
+    roster_validation_runs record (validation_date=NULL) together with all
+    daily conflicts in one nested SAVEPOINT-protected transaction.
+
+    Transaction ownership policy:
+    - If the caller already had an active transaction (db.in_transaction() was True),
+      that outer transaction ownership is preserved: validation writes are protected
+      by an inner SAVEPOINT and are not committed prematurely.
+    - If no transaction was open beforehand, this function commits on success and
+      rolls back on failure.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+
+    normalized_validated_by: str | None = None
+    if validated_by is not None:
+        if not isinstance(validated_by, str):
+            raise ValueError("validated_by must be a string when provided.")
+        stripped_actor = validated_by.strip()
+        if len(stripped_actor) > 100:
+            raise ValueError("validated_by must not exceed 100 characters.")
+        normalized_validated_by = stripped_actor or None
+
+    caller_had_transaction = db.in_transaction()
+    nested_entered = False
+    nested_rolled_back = False
+
+    try:
+        try:
+            # Wrap both read validation checks and persistence writes in a SAVEPOINT.
+            # Note: db.begin_nested() flushes pending caller ORM state into the outer
+            # transaction before starting the SAVEPOINT so caller state stays preserved
+            # if this SAVEPOINT later rolls back.
+            with db.begin_nested():
+                nested_entered = True
+                roster_row = (
+                    db.execute(
+                        text(
+                            """
+                            SELECT roster_id, month, year, status
+                            FROM rosters
+                            WHERE roster_id = :roster_id
+                            """
+                        ),
+                        {"roster_id": roster_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if roster_row is None:
+                    raise RosterNotFoundError(
+                        f"Roster with ID {roster_id} was not found."
+                    )
+
+                raw_status = roster_row.get("status")
+                roster_status = _normalize_status(raw_status)
+                if roster_status == "archived":
+                    raise ValueError(
+                        f"Roster ID {roster_id} is Archived and cannot be validated."
+                    )
+                if roster_status != "draft":
+                    raise DraftRosterRequiredError(
+                        f"Roster ID {roster_id} has status '{raw_status}'. "
+                        "Only Draft rosters can be validated."
+                    )
+
+                month = int(roster_row["month"])
+                year = int(roster_row["year"])
+                if month < 1 or month > 12 or year < 2000 or year > 2100:
+                    raise ValueError(
+                        f"Roster ID {roster_id} has unsupported month/year ({year:04d}-{month:02d})."
+                    )
+
+                _, total_days = calendar.monthrange(year, month)
+
+                daily_summary: list[dict[str, Any]] = []
+                aggregated_conflicts: list[dict[str, Any]] = []
+                total_entries = 0
+                valid_entries = 0
+                invalid_entries = 0
+                error_count = 0
+                warning_count = 0
+                total_conflicts = 0
+
+                for day in range(1, total_days + 1):
+                    current_date = date(year, month, day)
+                    day_res = _validate_single_roster_day_engine(
+                        db=db,
+                        roster_id=roster_id,
+                        parsed_date=current_date,
+                    )
+
+                    total_entries += int(day_res["total_entries"])
+                    valid_entries += int(day_res["valid_entries"])
+                    invalid_entries += int(day_res["invalid_entries"])
+                    error_count += int(day_res["error_count"])
+                    warning_count += int(day_res["warning_count"])
+                    total_conflicts += int(day_res["total_conflicts"])
+
+                    daily_summary.append(
+                        {
+                            "validation_date": current_date.isoformat(),
+                            "validation_status": day_res["validation_status"],
+                            "total_entries": int(day_res["total_entries"]),
+                            "valid_entries": int(day_res["valid_entries"]),
+                            "invalid_entries": int(day_res["invalid_entries"]),
+                            "error_count": int(day_res["error_count"]),
+                            "warning_count": int(day_res["warning_count"]),
+                            "total_conflicts": int(day_res["total_conflicts"]),
+                            "process_staffing": list(day_res["process_staffing"]),
+                        }
+                    )
+                    aggregated_conflicts.extend(day_res["conflicts"])
+
+                if error_count > 0:
+                    validation_status = "Failed"
+                    message = (
+                        f"Monthly roster validation failed with {error_count} error(s) "
+                        f"and {warning_count} warning(s)."
+                    )
+                elif warning_count > 0:
+                    validation_status = "Passed with Warnings"
+                    message = (
+                        f"Monthly roster validation passed with {warning_count} warning(s)."
+                    )
+                else:
+                    validation_status = "Passed"
+                    message = "Monthly roster validation passed with 0 errors and 0 warnings."
+
+                run_row = (
+                    db.execute(
+                        text(
+                            """
+                            INSERT INTO roster_validation_runs (
+                                roster_id,
+                                validation_status,
+                                total_conflicts,
+                                validated_by,
+                                validation_scope,
+                                validation_date,
+                                total_entries,
+                                valid_entries,
+                                error_count,
+                                warning_count
+                            )
+                            VALUES (
+                                :roster_id,
+                                :validation_status,
+                                :total_conflicts,
+                                :validated_by,
+                                'MONTHLY',
+                                NULL,
+                                :total_entries,
+                                :valid_entries,
+                                :error_count,
+                                :warning_count
+                            )
+                            RETURNING validation_id, validated_at
+                            """
+                        ),
+                        {
+                            "roster_id": roster_id,
+                            "validation_status": validation_status,
+                            "total_conflicts": total_conflicts,
+                            "validated_by": normalized_validated_by,
+                            "total_entries": total_entries,
+                            "valid_entries": valid_entries,
+                            "error_count": error_count,
+                            "warning_count": warning_count,
+                        },
+                    )
+                    .mappings()
+                    .one()
+                )
+                validation_id = int(run_row["validation_id"])
+                validated_at = run_row["validated_at"]
+
+                persisted_conflicts: list[dict[str, Any]] = []
+                conflict_insert_sql = text(
+                    """
+                    INSERT INTO roster_conflicts (
+                        validation_id,
+                        employee_id,
+                        brand_id,
+                        process_id,
+                        conflict_date,
+                        conflict_type,
+                        severity,
+                        description,
+                        resolution_status,
+                        roster_entry_id
+                    )
+                    VALUES (
+                        :validation_id,
+                        :employee_id,
+                        :brand_id,
+                        :process_id,
+                        :conflict_date,
+                        :conflict_type,
+                        :severity,
+                        :description,
+                        :resolution_status,
+                        :roster_entry_id
+                    )
+                    RETURNING conflict_id
+                    """
+                )
+                for conflict in aggregated_conflicts:
+                    conflict_id = int(
+                        db.execute(
+                            conflict_insert_sql,
+                            {
+                                "validation_id": validation_id,
+                                "employee_id": conflict["employee_id"],
+                                "brand_id": conflict["brand_id"],
+                                "process_id": conflict["process_id"],
+                                "conflict_date": conflict["conflict_date"],
+                                "conflict_type": conflict["conflict_type"],
+                                "severity": conflict["severity"],
+                                "description": conflict["description"],
+                                "resolution_status": conflict["resolution_status"],
+                                "roster_entry_id": conflict["roster_entry_id"],
+                            },
+                        ).scalar_one()
+                    )
+                    persisted_conflicts.append(
+                        {
+                            "conflict_id": conflict_id,
+                            "validation_id": validation_id,
+                            "roster_entry_id": conflict["roster_entry_id"],
+                            "employee_id": conflict["employee_id"],
+                            "brand_id": conflict["brand_id"],
+                            "process_id": conflict["process_id"],
+                            "conflict_date": conflict["conflict_date"].isoformat(),
+                            "conflict_type": conflict["conflict_type"],
+                            "severity": conflict["severity"],
+                            "description": conflict["description"],
+                            "resolution_status": conflict["resolution_status"],
+                        }
+                    )
+        except Exception:
+            if nested_entered:
+                nested_rolled_back = True
+            raise
+
+        if not caller_had_transaction:
+            db.commit()
+
+        return {
+            "validation_id": validation_id,
+            "roster_id": roster_id,
+            "validation_scope": "MONTHLY",
+            "validation_date": None,
+            "month": month,
+            "year": year,
+            "validation_status": validation_status,
+            "validated_by": normalized_validated_by,
+            "validated_at": (
+                validated_at.isoformat() if validated_at is not None else None
+            ),
+            "total_days": total_days,
+            "total_entries": total_entries,
+            "valid_entries": valid_entries,
+            "invalid_entries": invalid_entries,
+            "error_count": error_count,
+            "warning_count": warning_count,
+            "total_conflicts": total_conflicts,
+            "daily_summary": daily_summary,
+            "conflicts": persisted_conflicts,
+            "message": message,
+        }
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        ValueError,
+    ):
+        if not caller_had_transaction:
+            db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        logger.exception(
+            "Database error validating monthly roster roster_id=%s",
+            roster_id,
+        )
+        raise RuntimeError(
+            "Failed to validate monthly roster in the database."
+        ) from exc
+    except Exception:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+
+
+# =============================================================================
+# Module 6: Manual Roster Management
+# =============================================================================
+
+
+def _parse_optional_shift_time(
+    value: time | str | None,
+    field_name: str,
+) -> time | None:
+    """Validate and normalize an optional shift_start/shift_end value into naive datetime.time."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        raise ValueError(f"{field_name} must be a time or HH:MM[:SS] string, not datetime.")
+    if isinstance(value, time):
+        if value.tzinfo is not None:
+            raise ValueError(f"{field_name} must not include timezone information.")
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = time.fromisoformat(stripped)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid {field_name} '{value}'. Expected HH:MM or HH:MM:SS format."
+            ) from exc
+        if parsed.tzinfo is not None:
+            raise ValueError(f"{field_name} must not include timezone information.")
+        return parsed
+    raise ValueError(f"{field_name} must be a time object or ISO HH:MM[:SS] string.")
+
+
+def _validate_preinsert_non_working_status(
+    db: Session,
+    *,
+    employee_id: int,
+    brand_id: int,
+    parsed_date: date,
+    normalized_status: str,
+) -> None:
+    """
+    Validate backing conditions for a Non-Working roster entry before insertion,
+    reusing Module 1/5 lookup helpers without modifying existing modules.
+    """
+    pg_weekday = _to_postgres_weekday(parsed_date)
+
+    if normalized_status == "weekly off":
+        availability_by_emp = _get_availability_by_employee(
+            db, day_of_week=pg_weekday, roster_date=parsed_date
+        )
+        availability_type = availability_by_emp.get(employee_id)
+        normalized_availability = _normalize_status(availability_type)
+        if not normalized_availability:
+            raise ValueError(
+                "Employee has no effective Weekly Off availability record for this date."
+            )
+        if normalized_availability != "weekly off":
+            raise ValueError(
+                f"Employee availability on this date is '{availability_type}', not Weekly Off."
+            )
+        return
+
+    if normalized_status == "leave":
+        approved_leave_emp_ids = _get_approved_leave_employee_ids(db, parsed_date)
+        if employee_id not in approved_leave_emp_ids:
+            raise ValueError(
+                "Employee does not have an Approved leave covering this date."
+            )
+        return
+
+    if normalized_status == "comp-off":
+        approved_comp_off_emp_ids = _get_approved_comp_off_employee_ids(db, parsed_date)
+        if employee_id not in approved_comp_off_emp_ids:
+            raise ValueError(
+                "Employee does not have an Approved comp-off scheduled on this date."
+            )
+        return
+
+    if normalized_status == "public holiday off":
+        holiday_info = _get_public_holiday_info(
+            db, brand_id=brand_id, roster_date=parsed_date
+        )
+        if not holiday_info["is_public_holiday"]:
+            raise ValueError(
+                "Date is not a public holiday for this assignment's brand."
+            )
+        return
+
+    raise ValueError(f"Unsupported non-working schedule_status '{normalized_status}'.")
+
+
+def create_roster_entry(
+    db: Session,
+    roster_id: int,
+    employee_id: int,
+    assignment_id: int,
+    roster_date: date | datetime | str,
+    schedule_status: str,
+    shift_start: time | str | None = None,
+    shift_end: time | str | None = None,
+    changed_by: str | None = None,
+) -> dict[str, Any]:
+    """
+    Manually create a single roster entry on a Draft roster and record a CREATE
+    audit snapshot in roster_entry_audit within one atomic transaction/savepoint.
+
+    Does not invoke automatic validation or allocation modules.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+    if not isinstance(employee_id, int) or isinstance(employee_id, bool) or employee_id <= 0:
+        raise ValueError("employee_id must be a positive integer.")
+    if not isinstance(assignment_id, int) or isinstance(assignment_id, bool) or assignment_id <= 0:
+        raise ValueError("assignment_id must be a positive integer.")
+
+    parsed_date = _parse_roster_date(roster_date)
+
+    if not isinstance(schedule_status, str):
+        raise ValueError("schedule_status must be a non-empty string.")
+    normalized_schedule_status = _normalize_status(schedule_status)
+    canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(normalized_schedule_status)
+    if canonical_schedule_status is None:
+        allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
+        raise ValueError(
+            f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
+        )
+
+    parsed_shift_start = _parse_optional_shift_time(shift_start, "shift_start")
+    parsed_shift_end = _parse_optional_shift_time(shift_end, "shift_end")
+    if (
+        parsed_shift_start is not None
+        and parsed_shift_end is not None
+        and parsed_shift_end <= parsed_shift_start
+    ):
+        raise ValueError("shift_end must be greater than shift_start.")
+
+    normalized_changed_by: str | None = None
+    if changed_by is not None:
+        if not isinstance(changed_by, str):
+            raise ValueError("changed_by must be a string when provided.")
+        stripped_actor = changed_by.strip()
+        if len(stripped_actor) > 100:
+            raise ValueError("changed_by must not exceed 100 characters.")
+        normalized_changed_by = stripped_actor or None
+
+    caller_had_transaction = db.in_transaction()
+    nested_entered = False
+    nested_rolled_back = False
+
+    try:
+        try:
+            with db.begin_nested():
+                nested_entered = True
+
+                # 1. Confirm roster exists, is Draft, and matches roster_date month/year
+                resolved_roster_id = _resolve_target_roster_id(
+                    db, parsed_date, roster_id, "allocation"
+                )
+                assert resolved_roster_id is not None
+
+                # 2. Confirm employee exists and is Active
+                emp_row = (
+                    db.execute(
+                        text(
+                            """
+                            SELECT employee_id, employee_code, full_name, status
+                            FROM employees
+                            WHERE employee_id = :employee_id
+                            """
+                        ),
+                        {"employee_id": employee_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if emp_row is None:
+                    raise LookupError(f"Employee with ID {employee_id} was not found.")
+                if _normalize_status(emp_row.get("status")) != "active":
+                    raise ValueError(
+                        f"Employee {employee_id} ({emp_row['full_name']}) is not Active."
+                    )
+
+                # 3. Confirm assignment exists, matches employee_id, is Active, and valid on date
+                assign_row = (
+                    db.execute(
+                        text(
+                            """
+                            SELECT assignment_id, employee_id, brand_id, process_id,
+                                   start_date, end_date, status
+                            FROM employee_assignments
+                            WHERE assignment_id = :assignment_id
+                            """
+                        ),
+                        {"assignment_id": assignment_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if assign_row is None:
+                    raise LookupError(f"Assignment with ID {assignment_id} was not found.")
+                if int(assign_row["employee_id"]) != employee_id:
+                    raise ValueError(
+                        f"Assignment {assignment_id} belongs to employee "
+                        f"{assign_row['employee_id']}, not employee {employee_id}."
+                    )
+
+                process_id = int(assign_row["process_id"])
+                brand_id = int(assign_row["brand_id"])
+                process = _get_process(db, process_id)
+
+                assignments_by_emp = _get_assignments_by_employee(
+                    db, process_id=process_id, brand_id=brand_id
+                )
+                valid_assignment, assignment_error = _select_valid_assignment(
+                    assignments_by_emp.get(employee_id, []),
+                    parsed_date,
+                    preferred_assignment_ids={assignment_id},
+                )
+                if valid_assignment is None:
+                    raise ValueError(assignment_error or "Invalid employee assignment.")
+
+                # 4. Reject duplicate (roster_id, assignment_id, roster_date) across all statuses
+                duplicate_entry_id = (
+                    db.execute(
+                        text(
+                            """
+                            SELECT entry_id
+                            FROM roster_entries
+                            WHERE roster_id = :roster_id
+                              AND assignment_id = :assignment_id
+                              AND roster_date = :roster_date
+                            LIMIT 1
+                            """
+                        ),
+                        {
+                            "roster_id": resolved_roster_id,
+                            "assignment_id": assignment_id,
+                            "roster_date": parsed_date,
+                        },
+                    )
+                    .scalars()
+                    .first()
+                )
+                if duplicate_entry_id is not None:
+                    raise ValueError(
+                        f"Roster {resolved_roster_id} already has an entry (entry_id={duplicate_entry_id}) "
+                        f"for assignment {assignment_id} on {parsed_date.isoformat()}."
+                    )
+
+                # 5. Status-specific checks
+                if normalized_schedule_status == "working":
+                    # Reuse Module 2 process operating checks explicitly
+                    staff_info = get_required_staff(
+                        db=db,
+                        process_id=process_id,
+                        roster_date=parsed_date,
+                    )
+                    if not staff_info["process_operational"]:
+                        raise ValueError(staff_info["message"])
+
+                    # Reuse Module 1 eligibility checks (availability, leave, comp-off, Working conflict)
+                    eligibility = get_eligible_employees(
+                        db=db,
+                        process_id=process_id,
+                        roster_date=parsed_date,
+                        roster_id=resolved_roster_id,
+                        check_mode="allocation",
+                        preferred_assignment_id=assignment_id,
+                    )
+                    is_eligible = any(
+                        int(item["employee_id"]) == employee_id
+                        and int(item["assignment_id"]) == assignment_id
+                        for item in eligibility["eligible_employees"]
+                    )
+                    if not is_eligible:
+                        excl_reason = next(
+                            (
+                                item["exclusion_reason"]
+                                for item in eligibility["excluded_employees"]
+                                if int(item["employee_id"]) == employee_id
+                            ),
+                            "Employee is not eligible for this Working assignment on this date.",
+                        )
+                        raise ValueError(excl_reason)
+                else:
+                    _validate_preinsert_non_working_status(
+                        db,
+                        employee_id=employee_id,
+                        brand_id=int(process["brand_id"]),
+                        parsed_date=parsed_date,
+                        normalized_status=normalized_schedule_status,
+                    )
+
+                # 6. Insert roster entry with is_manual_change = TRUE
+                created_row = (
+                    db.execute(
+                        text(
+                            """
+                            INSERT INTO roster_entries (
+                                roster_id,
+                                employee_id,
+                                assignment_id,
+                                roster_date,
+                                schedule_status,
+                                shift_start,
+                                shift_end,
+                                is_manual_change
+                            )
+                            VALUES (
+                                :roster_id,
+                                :employee_id,
+                                :assignment_id,
+                                :roster_date,
+                                :schedule_status,
+                                :shift_start,
+                                :shift_end,
+                                TRUE
+                            )
+                            RETURNING entry_id,
+                                      roster_id,
+                                      employee_id,
+                                      assignment_id,
+                                      roster_date,
+                                      schedule_status,
+                                      shift_start,
+                                      shift_end,
+                                      is_manual_change,
+                                      created_at
+                            """
+                        ),
+                        {
+                            "roster_id": resolved_roster_id,
+                            "employee_id": employee_id,
+                            "assignment_id": assignment_id,
+                            "roster_date": parsed_date,
+                            "schedule_status": canonical_schedule_status,
+                            "shift_start": parsed_shift_start,
+                            "shift_end": parsed_shift_end,
+                        },
+                    )
+                    .mappings()
+                    .one()
+                )
+                entry_id = int(created_row["entry_id"])
+
+                new_values = {
+                    "entry_id": entry_id,
+                    "roster_id": int(created_row["roster_id"]),
+                    "employee_id": int(created_row["employee_id"]),
+                    "assignment_id": int(created_row["assignment_id"]),
+                    "roster_date": created_row["roster_date"].isoformat(),
+                    "schedule_status": created_row["schedule_status"],
+                    "shift_start": (
+                        created_row["shift_start"].isoformat()
+                        if created_row["shift_start"] is not None
+                        else None
+                    ),
+                    "shift_end": (
+                        created_row["shift_end"].isoformat()
+                        if created_row["shift_end"] is not None
+                        else None
+                    ),
+                    "is_manual_change": bool(created_row["is_manual_change"]),
+                    "created_at": (
+                        created_row["created_at"].isoformat()
+                        if created_row["created_at"] is not None
+                        else None
+                    ),
+                }
+
+                # 7. Insert CREATE audit record in the same transaction
+                audit_row = (
+                    db.execute(
+                        text(
+                            """
+                            INSERT INTO roster_entry_audit (
+                                roster_id,
+                                entry_id,
+                                change_action,
+                                old_values,
+                                new_values,
+                                changed_by
+                            )
+                            VALUES (
+                                :roster_id,
+                                :entry_id,
+                                'CREATE',
+                                NULL,
+                                CAST(:new_values AS jsonb),
+                                :changed_by
+                            )
+                            RETURNING audit_id, changed_at
+                            """
+                        ),
+                        {
+                            "roster_id": resolved_roster_id,
+                            "entry_id": entry_id,
+                            "new_values": json.dumps(new_values),
+                            "changed_by": normalized_changed_by,
+                        },
+                    )
+                    .mappings()
+                    .one()
+                )
+                audit_id = int(audit_row["audit_id"])
+                changed_at = audit_row["changed_at"]
+
+        except Exception:
+            if nested_entered:
+                nested_rolled_back = True
+            raise
+
+        if not caller_had_transaction:
+            db.commit()
+
+        return {
+            **new_values,
+            "audit_id": audit_id,
+            "change_action": "CREATE",
+            "changed_by": normalized_changed_by,
+            "changed_at": changed_at.isoformat() if changed_at is not None else None,
+            "message": "Roster entry created successfully.",
+        }
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        LookupError,
+        ValueError,
+    ):
+        if not caller_had_transaction:
+            db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        logger.exception(
+            "Database error creating roster entry roster_id=%s employee_id=%s assignment_id=%s roster_date=%s",
+            roster_id,
+            employee_id,
+            assignment_id,
+            parsed_date.isoformat(),
+        )
+        raise RuntimeError(
+            "Failed to create roster entry in the database."
         ) from exc
     except Exception:
         if not nested_rolled_back or not caller_had_transaction:

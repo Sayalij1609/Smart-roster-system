@@ -787,6 +787,92 @@ class DailyValidationModuleTests(unittest.TestCase):
         self.assertEqual(res_empty_mon["validation_status"], "Passed with Warnings")
         self.assertEqual(res_empty_mon["conflicts"][0]["conflict_type"], "INSUFFICIENT_STAFFING")
 
+    def test_10_daily_caller_owned_transaction_and_function_owned_commit(self) -> None:
+        roster_id = self._create_roster(month=3, year=2028)
+        self._create_process("PDT", "Daily Tx Proc", weekday_staff={1: (True, 1)})
+        self.db.commit()  # Start from clean transaction boundary (in_transaction() == False)
+
+        # 1. Successful daily validation inside an existing caller-owned transaction
+        caller_emp = self._create_employee("ED_CALLER", "Daily Caller Uncommitted", available_days=[1])
+        self.assertTrue(self.db.in_transaction())
+        outer_tx = self.db.get_transaction()
+
+        res_in_tx = validate_daily_roster(self.db, roster_id, "2028-03-06", validated_by="daily_caller")
+        self.assertTrue(self.db.in_transaction())
+        self.assertIs(self.db.get_transaction(), outer_tx)
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT COUNT(*) FROM roster_validation_runs WHERE validation_id = :vid"),
+                {"vid": res_in_tx["validation_id"]},
+            ).scalar_one(),
+            1,
+        )
+
+        # Caller rolls back outer transaction -> both caller work and daily validation undo together
+        self.db.rollback()
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT COUNT(*) FROM employees WHERE employee_id = :eid"),
+                {"eid": caller_emp},
+            ).scalar_one(),
+            0,
+        )
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT COUNT(*) FROM roster_validation_runs WHERE validation_id = :vid"),
+                {"vid": res_in_tx["validation_id"]},
+            ).scalar_one(),
+            0,
+        )
+        self.db.commit()
+
+        # 2. Failed daily persistence inside caller-owned transaction preserves caller work atomically
+        caller_keep = self._create_employee("ED_KEEP", "Daily Keep Caller", available_days=[1])
+        outer_tx_fail = self.db.get_transaction()
+        runs_before = self.db.execute(text("SELECT COUNT(*) FROM roster_validation_runs")).scalar_one()
+        conflicts_before = self.db.execute(text("SELECT COUNT(*) FROM roster_conflicts")).scalar_one()
+        real_execute = self.db.execute
+
+        def fail_on_conflict(statement, params=None, *args, **kwargs):
+            if "INSERT INTO roster_conflicts" in str(statement):
+                raise RuntimeError("Simulated daily conflict insert crash inside caller tx")
+            return real_execute(statement, params, *args, **kwargs)
+
+        with patch.object(self.db, "execute", side_effect=fail_on_conflict):
+            with self.assertRaises(RuntimeError):
+                validate_daily_roster(self.db, roster_id, "2028-03-06")
+
+        self.assertEqual(
+            self.db.execute(text("SELECT COUNT(*) FROM roster_validation_runs")).scalar_one(),
+            runs_before,
+        )
+        self.assertEqual(
+            self.db.execute(text("SELECT COUNT(*) FROM roster_conflicts")).scalar_one(),
+            conflicts_before,
+        )
+        self.assertTrue(self.db.in_transaction())
+        self.assertIs(self.db.get_transaction(), outer_tx_fail)
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT full_name FROM employees WHERE employee_id = :eid"),
+                {"eid": caller_keep},
+            ).scalar_one(),
+            "Daily Keep Caller",
+        )
+        self.db.commit()
+
+        # 3. Function-owned transaction (no caller tx open) commits cleanly
+        self.assertFalse(self.db.in_transaction())
+        res_owned = validate_daily_roster(self.db, roster_id, "2028-03-06", validated_by="daily_owned")
+        self.assertFalse(self.db.in_transaction())
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT COUNT(*) FROM roster_validation_runs WHERE validation_id = :vid"),
+                {"vid": res_owned["validation_id"]},
+            ).scalar_one(),
+            1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

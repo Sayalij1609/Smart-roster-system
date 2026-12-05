@@ -1,9 +1,9 @@
-from datetime import date
+from datetime import date, time
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -13,10 +13,12 @@ from app.services.roster_service import (
     RosterAlreadyPopulatedError,
     RosterEntryNotFoundError,
     RosterNotFoundError,
+    create_roster_entry,
     generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
     validate_daily_roster,
+    validate_monthly_roster,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,6 +148,84 @@ class DailyValidationResponse(BaseModel):
     total_conflicts: int
     process_staffing: list[ProcessStaffingValidationOut]
     conflicts: list[RosterConflictOut]
+    message: str
+
+
+class DailyValidationSummaryOut(BaseModel):
+    validation_date: str
+    validation_status: str
+    total_entries: int
+    valid_entries: int
+    invalid_entries: int
+    error_count: int
+    warning_count: int
+    total_conflicts: int
+    process_staffing: list[ProcessStaffingValidationOut]
+
+
+class MonthlyValidationResponse(BaseModel):
+    validation_id: int
+    roster_id: int
+    validation_scope: str
+    validation_date: None = None
+    month: int
+    year: int
+    validation_status: str
+    validated_by: str | None
+    validated_at: str | None
+    total_days: int
+    total_entries: int
+    valid_entries: int
+    invalid_entries: int
+    error_count: int
+    warning_count: int
+    total_conflicts: int
+    daily_summary: list[DailyValidationSummaryOut]
+    conflicts: list[RosterConflictOut]
+    message: str
+
+
+class RosterEntryCreateRequest(BaseModel):
+    roster_id: int = Field(..., gt=0, description="Target Draft roster ID")
+    employee_id: int = Field(..., gt=0, description="Target Active employee ID")
+    assignment_id: int = Field(..., gt=0, description="Target Active assignment ID")
+    roster_date: date = Field(..., description="Target roster date (YYYY-MM-DD)")
+    schedule_status: str = Field(
+        ...,
+        min_length=1,
+        max_length=30,
+        description="Schedule status: Working, Weekly Off, Leave, Comp-Off, or Public Holiday Off",
+    )
+    shift_start: time | None = Field(
+        default=None,
+        description="Optional shift start time (HH:MM or HH:MM:SS)",
+    )
+    shift_end: time | None = Field(
+        default=None,
+        description="Optional shift end time (HH:MM or HH:MM:SS)",
+    )
+    changed_by: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional identifier of manager creating this entry",
+    )
+
+
+class RosterEntryCreateResponse(BaseModel):
+    entry_id: int
+    roster_id: int
+    employee_id: int
+    assignment_id: int
+    roster_date: str
+    schedule_status: str
+    shift_start: str | None
+    shift_end: str | None
+    is_manual_change: bool
+    created_at: str | None
+    audit_id: int
+    change_action: str
+    changed_by: str | None
+    changed_at: str | None
     message: str
 
 
@@ -311,4 +391,85 @@ def run_daily_validation(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while validating daily roster.",
+        ) from exc
+
+
+@router.post(
+    "/validate-monthly",
+    response_model=MonthlyValidationResponse,
+    summary="Validate a Draft roster across an entire month and persist one MONTHLY validation run",
+)
+def run_monthly_validation(
+    roster_id: int = Query(..., gt=0, description="Target Draft roster ID"),
+    validated_by: str | None = Query(
+        default=None,
+        max_length=100,
+        description="Optional identifier of the user or system initiating validation",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 5 (Monthly Roster Validation).
+    Evaluates every calendar day of the target Draft roster's month and persists
+    a single MONTHLY validation run (validation_date=NULL) with all daily conflicts.
+    """
+    try:
+        return validate_monthly_roster(
+            db=db,
+            roster_id=roster_id,
+            validated_by=validated_by,
+        )
+    except (ProcessNotFoundError, RosterNotFoundError, RosterEntryNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in /api/roster/validate-monthly")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while validating monthly roster.",
+        ) from exc
+
+
+@router.post(
+    "/entries",
+    response_model=RosterEntryCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Manually add a roster entry to a Draft roster",
+)
+def add_manual_roster_entry(
+    payload: RosterEntryCreateRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 6 Phase 1 (Add Manual Roster Entry).
+    Validates eligibility/operating/non-working rules, inserts a manual
+    roster_entries record, and records a CREATE audit row atomically.
+    """
+    try:
+        return create_roster_entry(
+            db=db,
+            roster_id=payload.roster_id,
+            employee_id=payload.employee_id,
+            assignment_id=payload.assignment_id,
+            roster_date=payload.roster_date,
+            schedule_status=payload.schedule_status,
+            shift_start=payload.shift_start,
+            shift_end=payload.shift_end,
+            changed_by=payload.changed_by,
+        )
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        LookupError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in /api/roster/entries")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while creating roster entry.",
         ) from exc

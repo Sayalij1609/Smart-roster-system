@@ -16,6 +16,7 @@ from app.services.roster_service import (
     generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
+    validate_daily_roster,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,49 @@ class MonthlyRosterPreviewResponse(BaseModel):
     total_shortage: int
     is_fully_staffed: bool
     daily_rosters: list[DailyRosterPreviewOut]
+    message: str
+
+
+class RosterConflictOut(BaseModel):
+    conflict_id: int
+    validation_id: int
+    roster_entry_id: int | None
+    employee_id: int | None
+    brand_id: int | None
+    process_id: int | None
+    conflict_date: str
+    conflict_type: str
+    severity: str
+    description: str
+    resolution_status: str
+
+
+class ProcessStaffingValidationOut(BaseModel):
+    process_id: int
+    process_name: str
+    brand_id: int
+    required_staff: int
+    assigned_valid_staff: int
+    shortage: int
+    is_sufficient: bool
+
+
+class DailyValidationResponse(BaseModel):
+    validation_id: int
+    roster_id: int
+    validation_scope: str
+    validation_date: str
+    validation_status: str
+    validated_by: str | None
+    validated_at: str | None
+    total_entries: int
+    valid_entries: int
+    invalid_entries: int
+    error_count: int
+    warning_count: int
+    total_conflicts: int
+    process_staffing: list[ProcessStaffingValidationOut]
+    conflicts: list[RosterConflictOut]
     message: str
 
 
@@ -228,4 +272,43 @@ def read_monthly_preview(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while generating monthly roster preview.",
+        ) from exc
+
+
+@router.post(
+    "/validate-daily",
+    response_model=DailyValidationResponse,
+    summary="Validate a Draft roster for a single date and persist the validation run",
+)
+def run_daily_validation(
+    roster_id: int = Query(..., gt=0, description="Target Draft roster ID"),
+    roster_date: date = Query(..., description="Target roster date (YYYY-MM-DD)"),
+    validated_by: str | None = Query(
+        default=None,
+        max_length=100,
+        description="Optional identifier of the user or system initiating validation",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 5 (Daily Roster Validation).
+    Evaluates all roster entries and operational process staffing on roster_date,
+    persisting a DAILY validation run and all resulting conflicts in one transaction.
+    """
+    try:
+        return validate_daily_roster(
+            db=db,
+            roster_id=roster_id,
+            roster_date=roster_date,
+            validated_by=validated_by,
+        )
+    except (ProcessNotFoundError, RosterNotFoundError, RosterEntryNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in /api/roster/validate-daily")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while validating daily roster.",
         ) from exc

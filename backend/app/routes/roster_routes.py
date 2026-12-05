@@ -12,8 +12,10 @@ from app.services.roster_service import (
     ProcessNotFoundError,
     RosterAlreadyPopulatedError,
     RosterEntryNotFoundError,
+    RosterEntryReferencedByConflictError,
     RosterNotFoundError,
     create_roster_entry,
+    delete_roster_entry,
     generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
@@ -302,6 +304,16 @@ class RosterEntryUpdateResponse(_RosterEntryMutationResponse):
     pass
 
 
+class RosterEntryDeleteResponse(BaseModel):
+    entry_id: int
+    roster_id: int
+    audit_id: int
+    change_action: str
+    changed_by: str | None
+    changed_at: str | None
+    message: str
+
+
 @router.get(
     "/eligible-employees",
     response_model=EligibleEmployeesResponse,
@@ -584,4 +596,49 @@ def update_manual_roster_entry(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while updating roster entry.",
+        ) from exc
+
+
+@router.delete(
+    "/entries/{entry_id}",
+    response_model=RosterEntryDeleteResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Delete an existing entry from a Draft roster",
+)
+def delete_manual_roster_entry(
+    entry_id: int = Path(..., gt=0, description="Target roster entry ID"),
+    changed_by: str | None = Query(
+        default=None,
+        max_length=100,
+        description="Optional identifier of manager deleting this entry",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 6 Phase 3 (Delete Roster Entry).
+    Locks the target entry, verifies Draft status and absence of referencing
+    validation conflicts, records a DELETE audit row, and deletes the entry atomically.
+    """
+    try:
+        return delete_roster_entry(
+            db=db,
+            entry_id=entry_id,
+            changed_by=changed_by,
+        )
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        LookupError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RosterEntryReferencedByConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in DELETE /api/roster/entries/%s", entry_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while deleting roster entry.",
         ) from exc

@@ -46,6 +46,10 @@ class RosterAlreadyPopulatedError(ValueError):
     """Raised when monthly generation is attempted on a Draft roster that already has entries."""
 
 
+class RosterEntryReferencedByConflictError(Exception):
+    """Raised when a roster entry cannot be deleted because validation conflicts reference it."""
+
+
 def _parse_roster_date(roster_date: date | datetime | str) -> date:
     """Normalize and validate roster_date as a datetime.date instance."""
     if isinstance(roster_date, datetime):
@@ -3254,30 +3258,36 @@ def _normalize_changed_by(changed_by: str | None) -> str | None:
     return stripped_actor or None
 
 
-def _get_roster_entry(db: Session, entry_id: int) -> dict[str, Any]:
+def _get_roster_entry(
+    db: Session,
+    entry_id: int,
+    for_update: bool = False,
+) -> dict[str, Any]:
     """Fetch a single roster_entries record together with parent roster metadata."""
+    sql = """
+        SELECT re.entry_id,
+               re.roster_id,
+               re.employee_id,
+               re.assignment_id,
+               re.roster_date,
+               re.schedule_status,
+               re.shift_start,
+               re.shift_end,
+               re.is_manual_change,
+               re.created_at,
+               r.month  AS roster_month,
+               r.year   AS roster_year,
+               r.status AS roster_status
+        FROM roster_entries re
+        INNER JOIN rosters r ON r.roster_id = re.roster_id
+        WHERE re.entry_id = :entry_id
+    """
+    if for_update:
+        sql += " FOR UPDATE OF re"
+
     row = (
         db.execute(
-            text(
-                """
-                SELECT re.entry_id,
-                       re.roster_id,
-                       re.employee_id,
-                       re.assignment_id,
-                       re.roster_date,
-                       re.schedule_status,
-                       re.shift_start,
-                       re.shift_end,
-                       re.is_manual_change,
-                       re.created_at,
-                       r.month  AS roster_month,
-                       r.year   AS roster_year,
-                       r.status AS roster_status
-                FROM roster_entries re
-                INNER JOIN rosters r ON r.roster_id = re.roster_id
-                WHERE re.entry_id = :entry_id
-                """
-            ),
+            text(sql),
             {"entry_id": entry_id},
         )
         .mappings()
@@ -4013,6 +4023,157 @@ def update_roster_entry(
         )
         raise RuntimeError(
             "Failed to update roster entry in the database."
+        ) from exc
+    except Exception:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+
+
+def delete_roster_entry(
+    db: Session,
+    entry_id: int,
+    changed_by: str | None = None,
+) -> dict[str, Any]:
+    """
+    Delete a single entry from a Draft roster and record a DELETE audit snapshot
+    in roster_entry_audit within one atomic savepoint/transaction.
+
+    Locks the target roster_entries row with FOR UPDATE OF re, rejects deletion
+    if the parent roster is not Draft or if any roster_conflicts row references
+    the entry, and lets fk_audit_roster_entry (ON DELETE SET NULL) preserve the
+    audit record with entry_id = NULL after the row is deleted.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(entry_id, int) or isinstance(entry_id, bool) or entry_id <= 0:
+        raise ValueError("entry_id must be a positive integer.")
+
+    normalized_changed_by = _normalize_changed_by(changed_by)
+
+    caller_had_transaction = db.in_transaction()
+    nested_rolled_back = False
+    savepoint = None
+
+    try:
+        try:
+            savepoint = db.begin_nested()
+
+            # 1. Fetch and lock the target entry with parent roster metadata
+            existing_entry = _get_roster_entry(db, entry_id, for_update=True)
+            existing_roster_id = int(existing_entry["roster_id"])
+
+            # 2. Only Draft rosters may have entries deleted
+            raw_roster_status = existing_entry.get("roster_status")
+            normalized_roster_status = _normalize_status(raw_roster_status)
+            if normalized_roster_status == "archived":
+                raise ValueError(
+                    f"Roster ID {existing_roster_id} is Archived and cannot have entries deleted."
+                )
+            if normalized_roster_status != "draft":
+                raise DraftRosterRequiredError(
+                    f"Roster ID {existing_roster_id} has status '{raw_roster_status}'. "
+                    "Deletion is only allowed on Draft rosters."
+                )
+
+            # 3. Check for existing validation conflicts referencing this entry
+            referencing_conflicts = int(
+                db.execute(
+                    text(
+                        """
+                        SELECT COUNT(*)
+                        FROM roster_conflicts
+                        WHERE roster_entry_id = :entry_id
+                        """
+                    ),
+                    {"entry_id": entry_id},
+                ).scalar_one()
+            )
+            if referencing_conflicts > 0:
+                raise RosterEntryReferencedByConflictError(
+                    f"Roster entry {entry_id} cannot be deleted because "
+                    f"{referencing_conflicts} existing validation conflict record(s) reference it."
+                )
+
+            # 4. Capture complete pre-deletion snapshot
+            old_values = _serialize_roster_entry_snapshot(existing_entry)
+
+            # 5. Insert DELETE audit record while entry_id still exists so
+            # fk_audit_roster_entry (ON DELETE SET NULL) preserves it with entry_id = NULL
+            audit_id, changed_at = _insert_roster_entry_audit(
+                db,
+                roster_id=existing_roster_id,
+                entry_id=entry_id,
+                change_action="DELETE",
+                old_values=old_values,
+                new_values=None,
+                changed_by=normalized_changed_by,
+            )
+
+            # 6. Delete only the selected roster entry
+            deleted_row = (
+                db.execute(
+                    text(
+                        """
+                        DELETE FROM roster_entries
+                        WHERE entry_id = :entry_id
+                        RETURNING entry_id
+                        """
+                    ),
+                    {"entry_id": entry_id},
+                )
+                .mappings()
+                .first()
+            )
+            if deleted_row is None:
+                raise RosterEntryNotFoundError(
+                    f"Roster entry with ID {entry_id} was not found."
+                )
+            deleted_entry_id = int(deleted_row["entry_id"])
+
+            # 7. Commit savepoint
+            savepoint.commit()
+
+        except Exception:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            raise
+
+        if not caller_had_transaction:
+            db.commit()
+
+        return {
+            "entry_id": deleted_entry_id,
+            "roster_id": existing_roster_id,
+            "audit_id": audit_id,
+            "change_action": "DELETE",
+            "changed_by": normalized_changed_by,
+            "changed_at": changed_at.isoformat() if changed_at is not None else None,
+            "message": "Roster entry deleted successfully.",
+        }
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        RosterEntryReferencedByConflictError,
+        LookupError,
+        ValueError,
+    ):
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        logger.exception(
+            "Database error deleting roster entry entry_id=%s",
+            entry_id,
+        )
+        raise RuntimeError(
+            "Failed to delete roster entry from the database."
         ) from exc
     except Exception:
         if not nested_rolled_back or not caller_had_transaction:

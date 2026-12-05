@@ -2,8 +2,8 @@ from datetime import date, time
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -17,6 +17,7 @@ from app.services.roster_service import (
     generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
+    update_roster_entry,
     validate_daily_roster,
     validate_monthly_roster,
 )
@@ -211,7 +212,7 @@ class RosterEntryCreateRequest(BaseModel):
     )
 
 
-class RosterEntryCreateResponse(BaseModel):
+class _RosterEntryMutationResponse(BaseModel):
     entry_id: int
     roster_id: int
     employee_id: int
@@ -227,6 +228,78 @@ class RosterEntryCreateResponse(BaseModel):
     changed_by: str | None
     changed_at: str | None
     message: str
+
+
+class RosterEntryCreateResponse(_RosterEntryMutationResponse):
+    pass
+
+
+class RosterEntryUpdateRequest(BaseModel):
+    employee_id: int | None = Field(
+        default=None,
+        gt=0,
+        description="Updated Active employee ID",
+    )
+    assignment_id: int | None = Field(
+        default=None,
+        gt=0,
+        description="Updated Active assignment ID",
+    )
+    roster_date: date | None = Field(
+        default=None,
+        description="Updated roster date (YYYY-MM-DD)",
+    )
+    schedule_status: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=30,
+        description="Updated schedule status: Working, Weekly Off, Leave, Comp-Off, or Public Holiday Off",
+    )
+    shift_start: time | None = Field(
+        default=None,
+        description="Updated shift start time (HH:MM or HH:MM:SS), or null to clear",
+    )
+    shift_end: time | None = Field(
+        default=None,
+        description="Updated shift end time (HH:MM or HH:MM:SS), or null to clear",
+    )
+    changed_by: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional identifier of manager updating this entry",
+    )
+
+    @model_validator(mode="after")
+    def validate_patch_payload(self) -> "RosterEntryUpdateRequest":
+        for field_name in (
+            "employee_id",
+            "assignment_id",
+            "roster_date",
+            "schedule_status",
+        ):
+            if (
+                field_name in self.model_fields_set
+                and getattr(self, field_name) is None
+            ):
+                raise ValueError(f"{field_name} cannot be null when provided.")
+
+        updatable_fields = {
+            "employee_id",
+            "assignment_id",
+            "roster_date",
+            "schedule_status",
+            "shift_start",
+            "shift_end",
+        }
+        if not (self.model_fields_set & updatable_fields):
+            raise ValueError(
+                "At least one roster entry field must be provided to update."
+            )
+        return self
+
+
+class RosterEntryUpdateResponse(_RosterEntryMutationResponse):
+    pass
 
 
 @router.get(
@@ -472,4 +545,43 @@ def add_manual_roster_entry(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while creating roster entry.",
+        ) from exc
+
+
+@router.patch(
+    "/entries/{entry_id}",
+    response_model=RosterEntryUpdateResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update an existing manual or generated entry on a Draft roster",
+)
+def update_manual_roster_entry(
+    payload: RosterEntryUpdateRequest,
+    entry_id: int = Path(..., gt=0, description="Target roster entry ID"),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 6 Phase 2 (Update Existing Roster Entry).
+    Supports partial updates via model_fields_set, validates the complete
+    target entry, updates roster_entries, and records an UPDATE audit row atomically.
+    """
+    try:
+        update_kwargs = {
+            field_name: getattr(payload, field_name)
+            for field_name in payload.model_fields_set
+        }
+        return update_roster_entry(db=db, entry_id=entry_id, **update_kwargs)
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        LookupError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in /api/roster/entries/%s", entry_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while updating roster entry.",
         ) from exc

@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time as time_mod
 import unittest
 from datetime import date, time
 from pathlib import Path
@@ -16,11 +18,12 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 os.chdir(BACKEND_DIR)
 
-from app.database import engine, get_db  # noqa: E402
+from app.database import SessionLocal, engine, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.roster_service import (  # noqa: E402
     DraftRosterRequiredError,
     RosterEntryNotFoundError,
+    delete_roster_entry,
     update_roster_entry,
     validate_daily_roster,
 )
@@ -916,13 +919,27 @@ class RosterEntryUpdateTests(unittest.TestCase):
             )
             self.assertEqual(status_null, 422)
 
-        # 422 Unprocessable Entity - empty PATCH and changed_by-only PATCH
+        # 422 Unprocessable Entity - empty PATCH, changed_by-only PATCH, and unknown extra fields (roster_id)
         status_empty, _ = _asgi_patch_json(f"/api/roster/entries/{entry_id}", {})
         self.assertEqual(status_empty, 422)
         status_actor_only, _ = _asgi_patch_json(
             f"/api/roster/entries/{entry_id}", {"changed_by": "only_actor"}
         )
         self.assertEqual(status_actor_only, 422)
+        status_roster_id_only, _ = _asgi_patch_json(
+            f"/api/roster/entries/{entry_id}", {"roster_id": self.draft_roster_id}
+        )
+        self.assertEqual(status_roster_id_only, 422)
+        status_roster_id_extra, _ = _asgi_patch_json(
+            f"/api/roster/entries/{entry_id}",
+            {"roster_id": self.draft_roster_id, "shift_start": "09:30"},
+        )
+        self.assertEqual(status_roster_id_extra, 422)
+        status_unknown_extra, _ = _asgi_patch_json(
+            f"/api/roster/entries/{entry_id}",
+            {"unexpected_field": "abc", "shift_start": "09:30"},
+        )
+        self.assertEqual(status_unknown_extra, 422)
 
         # 404 Not Found - missing entry_id or missing employee_id
         status_404_entry, _ = _asgi_patch_json(
@@ -958,6 +975,475 @@ class RosterEntryUpdateTests(unittest.TestCase):
             )
             self.assertEqual(status_500, 500)
             self.assertNotIn("sensitive SQL", detail_500["detail"])
+
+    def test_10_for_update_locking_and_missing_row_on_update_returning(self) -> None:
+        # Verify FOR UPDATE OF re is used and disappearing row before UPDATE raises RosterEntryNotFoundError (404)
+        entry_id = self._insert_entry(
+            roster_date=date(2028, 3, 6),
+            schedule_status="Working",
+            shift_start=time(9, 0),
+            shift_end=time(17, 0),
+        )
+        self.db.commit()
+
+        # 1. Confirm FOR UPDATE OF re is emitted on lookup inside update_roster_entry
+        captured_sql: list[str] = []
+        real_execute = self.db.execute
+
+        def spy_execute(statement, params=None, *args, **kwargs):
+            captured_sql.append(str(statement))
+            return real_execute(statement, params, *args, **kwargs)
+
+        with patch.object(self.db, "execute", side_effect=spy_execute):
+            res = update_roster_entry(self.db, entry_id, shift_start="09:30")
+        self.assertEqual(res["shift_start"], "09:30:00")
+        self.assertTrue(
+            any("FOR UPDATE OF re" in sql for sql in captured_sql),
+            f"Expected FOR UPDATE OF re in update SQLs: {captured_sql}",
+        )
+        self.db.commit()
+
+        # 2. Simulate UPDATE ... RETURNING finding 0 rows inside a caller-owned transaction:
+        #    Must raise RosterEntryNotFoundError (not NoResultFound), insert no audit record,
+        #    and preserve the caller's uncommitted transaction.
+        caller_emp = self._create_employee("EUPD_VANISH", "Keep Caller Row", available_days=[1])
+        outer_tx = self.db.get_transaction()
+        audits_before = self.db.execute(
+            text("SELECT COUNT(*) FROM roster_entry_audit WHERE entry_id = :eid AND change_action = 'UPDATE'"),
+            {"eid": entry_id},
+        ).scalar_one()
+
+        class _EmptyMappingsResult:
+            def mappings(self):
+                return self
+
+            def first(self):
+                return None
+
+        def simulate_disappeared_update(statement, params=None, *args, **kwargs):
+            if "UPDATE roster_entries" in str(statement):
+                return _EmptyMappingsResult()
+            return real_execute(statement, params, *args, **kwargs)
+
+        with patch.object(self.db, "execute", side_effect=simulate_disappeared_update):
+            with self.assertRaises(RosterEntryNotFoundError):
+                update_roster_entry(self.db, entry_id, shift_start="10:00")
+
+        self.assertTrue(self.db.in_transaction())
+        self.assertIs(self.db.get_transaction(), outer_tx)
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT full_name FROM employees WHERE employee_id = :eid"),
+                {"eid": caller_emp},
+            ).scalar_one(),
+            "Keep Caller Row",
+        )
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT COUNT(*) FROM roster_entry_audit WHERE entry_id = :eid AND change_action = 'UPDATE'"),
+                {"eid": entry_id},
+            ).scalar_one(),
+            audits_before,
+        )
+
+        # Verify HTTP route maps missing-row RosterEntryNotFoundError to 404 (not 500)
+        def override_get_db():
+            yield self.db
+
+        app.dependency_overrides[get_db] = override_get_db
+        with patch.object(self.db, "execute", side_effect=simulate_disappeared_update):
+            status_404, _ = _asgi_patch_json(
+                f"/api/roster/entries/{entry_id}",
+                {"shift_start": "10:00"},
+            )
+        self.assertEqual(status_404, 404)
+
+
+class RosterEntryUpdateConcurrencyTests(unittest.TestCase):
+    """Genuine two-connection PostgreSQL concurrency tests for PATCH row locking."""
+
+    def _setup_committed_fixture(self) -> dict[str, int]:
+        setup_db = SessionLocal()
+        try:
+            brand_id = setup_db.execute(
+                text(
+                    "INSERT INTO brands (brand_code, brand_name, status) "
+                    "VALUES ('BR_CONC_UPD', 'Concurrent Update Brand', 'Active') RETURNING brand_id"
+                )
+            ).scalar_one()
+            proc_id = setup_db.execute(
+                text(
+                    "INSERT INTO processes (brand_id, process_code, process_name, status) "
+                    "VALUES (:bid, 'PCONC_UPD', 'Concurrent Update Proc', 'Active') RETURNING process_id"
+                ),
+                {"bid": brand_id},
+            ).scalar_one()
+            rule_id = setup_db.execute(
+                text(
+                    "INSERT INTO process_rules (process_id, operating_type, effective_from) "
+                    "VALUES (:pid, 'Weekly', DATE '2027-01-01') RETURNING rule_id"
+                ),
+                {"pid": proc_id},
+            ).scalar_one()
+            for dow in range(7):
+                setup_db.execute(
+                    text(
+                        "INSERT INTO process_day_rules (rule_id, day_of_week, is_operational, minimum_staff) "
+                        "VALUES (:rid, :dow, TRUE, 1)"
+                    ),
+                    {"rid": rule_id, "dow": dow},
+                )
+            emp_id = setup_db.execute(
+                text(
+                    "INSERT INTO employees (employee_code, full_name, email, status) "
+                    "VALUES ('ECONC_UPD', 'Concurrent Update Emp', 'econc_upd@example.com', 'Active') RETURNING employee_id"
+                )
+            ).scalar_one()
+            for dow in range(7):
+                setup_db.execute(
+                    text(
+                        "INSERT INTO employee_availability (employee_id, day_of_week, availability_type, effective_from) "
+                        "VALUES (:eid, :dow, 'Available', DATE '2027-01-01')"
+                    ),
+                    {"eid": emp_id, "dow": dow},
+                )
+            assign_id = setup_db.execute(
+                text(
+                    "INSERT INTO employee_assignments (employee_id, brand_id, process_id, start_date, end_date, status) "
+                    "VALUES (:eid, :bid, :pid, DATE '2027-01-01', NULL, 'Active') RETURNING assignment_id"
+                ),
+                {"eid": emp_id, "bid": brand_id, "pid": proc_id},
+            ).scalar_one()
+            next_version = setup_db.execute(
+                text("SELECT COALESCE(MAX(version), 0) + 1 FROM rosters WHERE month = 10 AND year = 2029")
+            ).scalar_one()
+            roster_id = setup_db.execute(
+                text(
+                    "INSERT INTO rosters (month, year, version, status, created_by) "
+                    "VALUES (10, 2029, :v, 'Draft', 'concurrency_test') RETURNING roster_id"
+                ),
+                {"v": int(next_version)},
+            ).scalar_one()
+            entry_id = setup_db.execute(
+                text(
+                    "INSERT INTO roster_entries "
+                    "(roster_id, employee_id, assignment_id, roster_date, schedule_status, shift_start, shift_end, is_manual_change) "
+                    "VALUES (:rid, :eid, :aid, DATE '2029-10-08', 'Working', TIME '09:00', TIME '17:00', FALSE) "
+                    "RETURNING entry_id"
+                ),
+                {"rid": roster_id, "eid": emp_id, "aid": assign_id},
+            ).scalar_one()
+            setup_db.commit()
+            return {
+                "brand_id": int(brand_id),
+                "proc_id": int(proc_id),
+                "rule_id": int(rule_id),
+                "emp_id": int(emp_id),
+                "assign_id": int(assign_id),
+                "roster_id": int(roster_id),
+                "entry_id": int(entry_id),
+            }
+        finally:
+            setup_db.close()
+
+    def _cleanup_committed_fixture(self, ids: dict[str, int] | None) -> None:
+        if not ids:
+            return
+        cleanup_db = SessionLocal()
+        try:
+            cleanup_db.execute(
+                text("DELETE FROM roster_entry_audit WHERE roster_id = :rid"),
+                {"rid": ids["roster_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM roster_entries WHERE roster_id = :rid"),
+                {"rid": ids["roster_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM rosters WHERE roster_id = :rid"),
+                {"rid": ids["roster_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM employee_assignments WHERE assignment_id = :aid"),
+                {"aid": ids["assign_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM employee_availability WHERE employee_id = :eid"),
+                {"eid": ids["emp_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM employees WHERE employee_id = :eid"),
+                {"eid": ids["emp_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM process_day_rules WHERE rule_id = :rid"),
+                {"rid": ids["rule_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM process_rules WHERE rule_id = :rid"),
+                {"rid": ids["rule_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM processes WHERE process_id = :pid"),
+                {"pid": ids["proc_id"]},
+            )
+            cleanup_db.execute(
+                text("DELETE FROM brands WHERE brand_id = :bid"),
+                {"bid": ids["brand_id"]},
+            )
+            cleanup_db.commit()
+        finally:
+            cleanup_db.close()
+
+    def test_11_concurrent_patch_waits_for_row_lock_and_preserves_audit_sequence(self) -> None:
+        # Test A: Simultaneous PATCH across two independent PostgreSQL connections
+        ids = self._setup_committed_fixture()
+        try:
+            entry_id = ids["entry_id"]
+            roster_id = ids["roster_id"]
+
+            db_a = SessionLocal()
+            db_a.begin()
+            thread_b_started = threading.Event()
+            b_result: dict[str, object] = {}
+
+            try:
+                # Connection A updates shift_start and holds the uncommitted PostgreSQL row lock
+                res_a = update_roster_entry(
+                    db_a,
+                    entry_id,
+                    shift_start="10:00",
+                    changed_by="conn_a",
+                )
+                self.assertEqual(res_a["shift_start"], "10:00:00")
+
+                def run_b() -> None:
+                    db_b = SessionLocal()
+                    try:
+                        thread_b_started.set()
+                        t0 = time_mod.monotonic()
+                        b_result["res"] = update_roster_entry(
+                            db_b,
+                            entry_id,
+                            shift_end="16:00",
+                            changed_by="conn_b",
+                        )
+                        b_result["elapsed"] = time_mod.monotonic() - t0
+                    except Exception as exc:  # noqa: BLE001
+                        b_result["exc"] = exc
+                    finally:
+                        db_b.close()
+
+                t_b = threading.Thread(target=run_b, daemon=True)
+                t_b.start()
+                self.assertTrue(thread_b_started.wait(timeout=5))
+
+                # Give PostgreSQL time to enqueue Connection B on A's row lock, confirming B genuinely waits
+                threading.Event().wait(0.35)
+                self.assertTrue(t_b.is_alive())
+
+                db_a.commit()
+            finally:
+                if db_a.in_transaction():
+                    db_a.rollback()
+                db_a.close()
+
+            t_b.join(timeout=5)
+            self.assertFalse(t_b.is_alive())
+            self.assertNotIn("exc", b_result)
+            self.assertGreaterEqual(float(b_result["elapsed"]), 0.25)
+
+            verify_db = SessionLocal()
+            try:
+                final_row = (
+                    verify_db.execute(
+                        text(
+                            "SELECT shift_start, shift_end, is_manual_change "
+                            "FROM roster_entries WHERE entry_id = :eid"
+                        ),
+                        {"eid": entry_id},
+                    )
+                    .mappings()
+                    .one()
+                )
+                # Both A's shift_start and B's shift_end are preserved (no lost update!)
+                self.assertEqual(final_row["shift_start"], time(10, 0))
+                self.assertEqual(final_row["shift_end"], time(16, 0))
+                self.assertTrue(final_row["is_manual_change"])
+
+                audits = (
+                    verify_db.execute(
+                        text(
+                            "SELECT change_action, changed_by, old_values, new_values "
+                            "FROM roster_entry_audit WHERE roster_id = :rid ORDER BY audit_id ASC"
+                        ),
+                        {"rid": roster_id},
+                    )
+                    .mappings()
+                    .all()
+                )
+                self.assertEqual(len(audits), 2)
+                self.assertEqual(audits[0]["changed_by"], "conn_a")
+                self.assertEqual(audits[0]["old_values"]["shift_start"], "09:00:00")
+                self.assertEqual(audits[0]["old_values"]["shift_end"], "17:00:00")
+                self.assertEqual(audits[0]["new_values"]["shift_start"], "10:00:00")
+                self.assertEqual(audits[0]["new_values"]["shift_end"], "17:00:00")
+
+                # Connection B must have read A's committed snapshot as its old_values
+                self.assertEqual(audits[1]["changed_by"], "conn_b")
+                self.assertEqual(audits[1]["old_values"]["shift_start"], "10:00:00")
+                self.assertEqual(audits[1]["old_values"]["shift_end"], "17:00:00")
+                self.assertEqual(audits[1]["new_values"]["shift_start"], "10:00:00")
+                self.assertEqual(audits[1]["new_values"]["shift_end"], "16:00:00")
+            finally:
+                verify_db.close()
+        finally:
+            self._cleanup_committed_fixture(ids)
+
+    def test_12_concurrent_patch_versus_delete_on_two_connections(self) -> None:
+        # Test B: Concurrent PATCH <-> DELETE in both lock orderings on independent connections
+        # Direction 1: Connection A holds PATCH lock, Connection B waits to DELETE -> deletes latest state cleanly
+        ids1 = self._setup_committed_fixture()
+        try:
+            entry_id = ids1["entry_id"]
+            roster_id = ids1["roster_id"]
+
+            db_a = SessionLocal()
+            db_a.begin()
+            b_started = threading.Event()
+            b_result: dict[str, object] = {}
+
+            try:
+                _ = update_roster_entry(db_a, entry_id, shift_start="10:30", changed_by="patch_first")
+
+                def run_delete() -> None:
+                    db_b = SessionLocal()
+                    try:
+                        b_started.set()
+                        t0 = time_mod.monotonic()
+                        b_result["res"] = delete_roster_entry(db_b, entry_id, changed_by="delete_second")
+                        b_result["elapsed"] = time_mod.monotonic() - t0
+                    except Exception as exc:  # noqa: BLE001
+                        b_result["exc"] = exc
+                    finally:
+                        db_b.close()
+
+                t_del = threading.Thread(target=run_delete, daemon=True)
+                t_del.start()
+                self.assertTrue(b_started.wait(timeout=5))
+
+                threading.Event().wait(0.35)
+                self.assertTrue(t_del.is_alive())
+
+                db_a.commit()
+            finally:
+                if db_a.in_transaction():
+                    db_a.rollback()
+                db_a.close()
+
+            t_del.join(timeout=5)
+            self.assertFalse(t_del.is_alive())
+            self.assertNotIn("exc", b_result)
+            self.assertGreaterEqual(float(b_result["elapsed"]), 0.25)
+
+            verify_db = SessionLocal()
+            try:
+                self.assertEqual(
+                    verify_db.execute(
+                        text("SELECT COUNT(*) FROM roster_entries WHERE entry_id = :eid"),
+                        {"eid": entry_id},
+                    ).scalar_one(),
+                    0,
+                )
+                audits = (
+                    verify_db.execute(
+                        text(
+                            "SELECT entry_id, change_action, changed_by, old_values, new_values "
+                            "FROM roster_entry_audit WHERE roster_id = :rid ORDER BY audit_id ASC"
+                        ),
+                        {"rid": roster_id},
+                    )
+                    .mappings()
+                    .all()
+                )
+                self.assertEqual([a["change_action"] for a in audits], ["UPDATE", "DELETE"])
+                self.assertIsNone(audits[0]["entry_id"])
+                self.assertIsNone(audits[1]["entry_id"])
+                self.assertEqual(audits[1]["old_values"]["shift_start"], "10:30:00")
+                self.assertIsNone(audits[1]["new_values"])
+            finally:
+                verify_db.close()
+        finally:
+            self._cleanup_committed_fixture(ids1)
+
+        # Direction 2: Connection A holds DELETE lock, Connection B waits to PATCH -> raises RosterEntryNotFoundError (404), no 500
+        ids2 = self._setup_committed_fixture()
+        try:
+            entry_id = ids2["entry_id"]
+            roster_id = ids2["roster_id"]
+
+            db_a = SessionLocal()
+            db_a.begin()
+            b_started = threading.Event()
+            b_result2: dict[str, object] = {}
+
+            try:
+                _ = delete_roster_entry(db_a, entry_id, changed_by="delete_first")
+
+                def run_patch() -> None:
+                    db_b = SessionLocal()
+                    try:
+                        b_started.set()
+                        t0 = time_mod.monotonic()
+                        b_result2["res"] = update_roster_entry(
+                            db_b, entry_id, shift_start="11:00", changed_by="patch_second"
+                        )
+                        b_result2["elapsed"] = time_mod.monotonic() - t0
+                    except Exception as exc:  # noqa: BLE001
+                        b_result2["exc"] = exc
+                        b_result2["elapsed"] = time_mod.monotonic() - t0
+                    finally:
+                        db_b.close()
+
+                t_patch = threading.Thread(target=run_patch, daemon=True)
+                t_patch.start()
+                self.assertTrue(b_started.wait(timeout=5))
+
+                threading.Event().wait(0.35)
+                self.assertTrue(t_patch.is_alive())
+
+                db_a.commit()
+            finally:
+                if db_a.in_transaction():
+                    db_a.rollback()
+                db_a.close()
+
+            t_patch.join(timeout=5)
+            self.assertFalse(t_patch.is_alive())
+            self.assertIn("exc", b_result2)
+            self.assertIsInstance(b_result2["exc"], RosterEntryNotFoundError)
+            self.assertGreaterEqual(float(b_result2["elapsed"]), 0.25)
+
+            verify_db = SessionLocal()
+            try:
+                audits = (
+                    verify_db.execute(
+                        text(
+                            "SELECT change_action, changed_by "
+                            "FROM roster_entry_audit WHERE roster_id = :rid ORDER BY audit_id ASC"
+                        ),
+                        {"rid": roster_id},
+                    )
+                    .mappings()
+                    .all()
+                )
+                self.assertEqual(len(audits), 1)
+                self.assertEqual(audits[0]["change_action"], "DELETE")
+                self.assertEqual(audits[0]["changed_by"], "delete_first")
+            finally:
+                verify_db.close()
+        finally:
+            self._cleanup_committed_fixture(ids2)
 
 
 if __name__ == "__main__":

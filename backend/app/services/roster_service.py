@@ -1,12 +1,14 @@
 import calendar
 from collections import deque
 from datetime import date, datetime, time, timedelta
+import hashlib
 import json
 import logging
+import struct
 from typing import Any
 
 from sqlalchemy import bindparam, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,10 @@ class RosterAlreadyPopulatedError(ValueError):
 
 class RosterEntryReferencedByConflictError(Exception):
     """Raised when a roster entry cannot be deleted because validation conflicts reference it."""
+
+
+class DuplicateRosterEntryError(Exception):
+    """Raised when a roster entry conflicts with unique (roster_id, assignment_id, roster_date)."""
 
 
 def _parse_roster_date(roster_date: date | datetime | str) -> date:
@@ -2815,347 +2821,6 @@ def validate_daily_roster(
         raise
 
 
-def _validate_optional_positive_int(
-    value: int | None,
-    field_name: str,
-) -> int | None:
-    """Validate an optional positive integer filter (rejecting booleans and <= 0)."""
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{field_name} must be a positive integer.")
-    return value
-
-
-def _build_roster_entries_filter_clause(
-    *,
-    roster_id: int,
-    parsed_roster_date: date | None,
-    parsed_start_date: date | None,
-    parsed_end_date: date | None,
-    employee_id: int | None,
-    process_id: int | None,
-    brand_id: int | None,
-    canonical_schedule_status: str | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build shared SQL WHERE predicates and parameters for count and page queries."""
-    conditions = ["re.roster_id = :roster_id"]
-    params: dict[str, Any] = {"roster_id": roster_id}
-
-    if parsed_roster_date is not None:
-        conditions.append("re.roster_date = :roster_date")
-        params["roster_date"] = parsed_roster_date
-    if parsed_start_date is not None:
-        conditions.append("re.roster_date >= :start_date")
-        params["start_date"] = parsed_start_date
-    if parsed_end_date is not None:
-        conditions.append("re.roster_date <= :end_date")
-        params["end_date"] = parsed_end_date
-    if employee_id is not None:
-        conditions.append("re.employee_id = :employee_id")
-        params["employee_id"] = employee_id
-    if process_id is not None:
-        conditions.append("ea.process_id = :process_id")
-        params["process_id"] = process_id
-    if brand_id is not None:
-        conditions.append("ea.brand_id = :brand_id")
-        params["brand_id"] = brand_id
-    if canonical_schedule_status is not None:
-        conditions.append("re.schedule_status = :schedule_status")
-        params["schedule_status"] = canonical_schedule_status
-
-    return " AND ".join(conditions), params
-
-
-def _serialize_roster_entry_detail_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Map a single joined roster_entries row into nested API-compatible dictionaries."""
-    return {
-        "entry_id": int(row["entry_id"]),
-        "roster_id": int(row["roster_id"]),
-        "roster_date": row["roster_date"].isoformat(),
-        "schedule_status": row["schedule_status"],
-        "shift_start": (
-            row["shift_start"].isoformat()
-            if row["shift_start"] is not None
-            else None
-        ),
-        "shift_end": (
-            row["shift_end"].isoformat()
-            if row["shift_end"] is not None
-            else None
-        ),
-        "is_manual_change": bool(row["is_manual_change"]),
-        "created_at": (
-            row["created_at"].isoformat()
-            if row["created_at"] is not None
-            else None
-        ),
-        "employee": {
-            "employee_id": int(row["employee_id"]),
-            "employee_code": row["employee_code"],
-            "full_name": row["employee_full_name"],
-            "status": row["employee_status"],
-        },
-        "assignment": {
-            "assignment_id": int(row["assignment_id"]),
-            "start_date": row["assignment_start_date"].isoformat(),
-            "end_date": (
-                row["assignment_end_date"].isoformat()
-                if row["assignment_end_date"] is not None
-                else None
-            ),
-            "status": row["assignment_status"],
-        },
-        "process": {
-            "process_id": int(row["process_id"]),
-            "process_code": row["process_code"],
-            "process_name": row["process_name"],
-            "status": row["process_status"],
-        },
-        "brand": {
-            "brand_id": int(row["brand_id"]),
-            "brand_code": row["brand_code"],
-            "brand_name": row["brand_name"],
-            "status": row["brand_status"],
-        },
-    }
-
-
-def get_roster_entries(
-    db: Session,
-    roster_id: int,
-    roster_date: date | datetime | str | None = None,
-    start_date: date | datetime | str | None = None,
-    end_date: date | datetime | str | None = None,
-    employee_id: int | None = None,
-    process_id: int | None = None,
-    brand_id: int | None = None,
-    schedule_status: str | None = None,
-    page: int = 1,
-    page_size: int = 50,
-) -> dict[str, Any]:
-    """
-    Read-only paginated retrieval of roster entries for a roster (Draft, Published,
-    Finalised, or Archived), with database-level filtering and joined employee,
-    assignment, process, and brand metadata.
-    """
-    if db is None:
-        raise ValueError("Database session must not be None.")
-    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
-        raise ValueError("roster_id must be a positive integer.")
-
-    validated_employee_id = _validate_optional_positive_int(employee_id, "employee_id")
-    validated_process_id = _validate_optional_positive_int(process_id, "process_id")
-    validated_brand_id = _validate_optional_positive_int(brand_id, "brand_id")
-
-    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-        raise ValueError("page must be an integer >= 1.")
-    if (
-        not isinstance(page_size, int)
-        or isinstance(page_size, bool)
-        or page_size < 1
-        or page_size > 200
-    ):
-        raise ValueError("page_size must be an integer between 1 and 200.")
-
-    parsed_roster_date = (
-        _parse_roster_date(roster_date) if roster_date is not None else None
-    )
-    parsed_start_date = (
-        _parse_roster_date(start_date) if start_date is not None else None
-    )
-    parsed_end_date = (
-        _parse_roster_date(end_date) if end_date is not None else None
-    )
-
-    if parsed_roster_date is not None and (
-        parsed_start_date is not None or parsed_end_date is not None
-    ):
-        raise ValueError("roster_date cannot be combined with start_date or end_date.")
-    if (
-        parsed_start_date is not None
-        and parsed_end_date is not None
-        and parsed_end_date < parsed_start_date
-    ):
-        raise ValueError("end_date cannot be earlier than start_date.")
-
-    canonical_schedule_status: str | None = None
-    if schedule_status is not None:
-        if not isinstance(schedule_status, str):
-            raise ValueError("schedule_status must be a non-empty string.")
-        normalized_status = _normalize_status(schedule_status)
-        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(normalized_status)
-        if canonical_schedule_status is None:
-            allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
-            raise ValueError(
-                f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
-            )
-
-    caller_had_transaction = db.in_transaction()
-
-    try:
-        # 1. Fetch parent roster metadata (all statuses permitted)
-        roster_row = (
-            db.execute(
-                text(
-                    """
-                    SELECT roster_id, month, year, version, status
-                    FROM rosters
-                    WHERE roster_id = :roster_id
-                    """
-                ),
-                {"roster_id": roster_id},
-            )
-            .mappings()
-            .first()
-        )
-        if roster_row is None:
-            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
-
-        roster_month = int(roster_row["month"])
-        roster_year = int(roster_row["year"])
-        roster_version = int(roster_row["version"])
-        roster_status = roster_row.get("status")
-
-        # Validate every supplied date belongs to the target roster's month and year
-        for field_label, dt_val in (
-            ("roster_date", parsed_roster_date),
-            ("start_date", parsed_start_date),
-            ("end_date", parsed_end_date),
-        ):
-            if dt_val is not None and (
-                dt_val.month != roster_month or dt_val.year != roster_year
-            ):
-                raise ValueError(
-                    f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
-                    f"match requested {field_label} ({dt_val.year:04d}-{dt_val.month:02d})."
-                )
-
-        from_joins_sql = """
-            FROM roster_entries re
-            INNER JOIN employees e ON e.employee_id = re.employee_id
-            INNER JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
-            INNER JOIN processes p ON p.process_id = ea.process_id
-            INNER JOIN brands b ON b.brand_id = ea.brand_id
-        """
-        where_sql, base_params = _build_roster_entries_filter_clause(
-            roster_id=roster_id,
-            parsed_roster_date=parsed_roster_date,
-            parsed_start_date=parsed_start_date,
-            parsed_end_date=parsed_end_date,
-            employee_id=validated_employee_id,
-            process_id=validated_process_id,
-            brand_id=validated_brand_id,
-            canonical_schedule_status=canonical_schedule_status,
-        )
-
-        # 2. Separate COUNT(*) query so out-of-range pages still preserve accurate totals
-        total_count = int(
-            db.execute(
-                text(f"SELECT COUNT(*) {from_joins_sql} WHERE {where_sql}"),
-                base_params,
-            ).scalar_one()
-        )
-
-        offset = (page - 1) * page_size
-        page_params = {
-            **base_params,
-            "limit": page_size,
-            "offset": offset,
-        }
-
-        # 3. Single joined paginated query with deterministic tie-breaking ordering
-        entry_rows = (
-            db.execute(
-                text(
-                    f"""
-                    SELECT
-                        re.entry_id,
-                        re.roster_id,
-                        re.roster_date,
-                        re.schedule_status,
-                        re.shift_start,
-                        re.shift_end,
-                        re.is_manual_change,
-                        re.created_at,
-                        e.employee_id,
-                        e.employee_code,
-                        e.full_name   AS employee_full_name,
-                        e.status      AS employee_status,
-                        ea.assignment_id,
-                        ea.start_date AS assignment_start_date,
-                        ea.end_date   AS assignment_end_date,
-                        ea.status     AS assignment_status,
-                        p.process_id,
-                        p.process_code,
-                        p.process_name,
-                        p.status      AS process_status,
-                        b.brand_id,
-                        b.brand_code,
-                        b.brand_name,
-                        b.status      AS brand_status
-                    {from_joins_sql}
-                    WHERE {where_sql}
-                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
-                    LIMIT :limit OFFSET :offset
-                    """
-                ),
-                page_params,
-            )
-            .mappings()
-            .all()
-        )
-
-        entries = [
-            _serialize_roster_entry_detail_row(dict(row)) for row in entry_rows
-        ]
-        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
-        has_next = page < total_pages
-        has_previous = total_count > 0 and page > 1
-
-        return {
-            "roster_id": roster_id,
-            "month": roster_month,
-            "year": roster_year,
-            "version": roster_version,
-            "roster_status": roster_status,
-            "page": page,
-            "page_size": page_size,
-            "total_count": total_count,
-            "total_pages": total_pages,
-            "has_next": has_next,
-            "has_previous": has_previous,
-            "entries": entries,
-            "message": (
-                f"Retrieved {len(entries)} roster "
-                f"{'entry' if len(entries) == 1 else 'entries'}."
-                if entries
-                else "No roster entries matched the specified criteria."
-            ),
-        }
-
-    except (
-        ProcessNotFoundError,
-        RosterNotFoundError,
-        RosterEntryNotFoundError,
-        DraftRosterRequiredError,
-        LookupError,
-        ValueError,
-    ):
-        raise
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Database error retrieving roster entries roster_id=%s",
-            roster_id,
-        )
-        raise RuntimeError(
-            "Failed to retrieve roster entries from the database."
-        ) from exc
-    finally:
-        if not caller_had_transaction and db.in_transaction():
-            db.rollback()
-
-
 def validate_monthly_roster(
     db: Session,
     roster_id: int,
@@ -3461,347 +3126,6 @@ def validate_monthly_roster(
         if not nested_rolled_back or not caller_had_transaction:
             db.rollback()
         raise
-
-
-def _validate_optional_positive_int(
-    value: int | None,
-    field_name: str,
-) -> int | None:
-    """Validate an optional positive integer filter (rejecting booleans and <= 0)."""
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{field_name} must be a positive integer.")
-    return value
-
-
-def _build_roster_entries_filter_clause(
-    *,
-    roster_id: int,
-    parsed_roster_date: date | None,
-    parsed_start_date: date | None,
-    parsed_end_date: date | None,
-    employee_id: int | None,
-    process_id: int | None,
-    brand_id: int | None,
-    canonical_schedule_status: str | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build shared SQL WHERE predicates and parameters for count and page queries."""
-    conditions = ["re.roster_id = :roster_id"]
-    params: dict[str, Any] = {"roster_id": roster_id}
-
-    if parsed_roster_date is not None:
-        conditions.append("re.roster_date = :roster_date")
-        params["roster_date"] = parsed_roster_date
-    if parsed_start_date is not None:
-        conditions.append("re.roster_date >= :start_date")
-        params["start_date"] = parsed_start_date
-    if parsed_end_date is not None:
-        conditions.append("re.roster_date <= :end_date")
-        params["end_date"] = parsed_end_date
-    if employee_id is not None:
-        conditions.append("re.employee_id = :employee_id")
-        params["employee_id"] = employee_id
-    if process_id is not None:
-        conditions.append("ea.process_id = :process_id")
-        params["process_id"] = process_id
-    if brand_id is not None:
-        conditions.append("ea.brand_id = :brand_id")
-        params["brand_id"] = brand_id
-    if canonical_schedule_status is not None:
-        conditions.append("re.schedule_status = :schedule_status")
-        params["schedule_status"] = canonical_schedule_status
-
-    return " AND ".join(conditions), params
-
-
-def _serialize_roster_entry_detail_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Map a single joined roster_entries row into nested API-compatible dictionaries."""
-    return {
-        "entry_id": int(row["entry_id"]),
-        "roster_id": int(row["roster_id"]),
-        "roster_date": row["roster_date"].isoformat(),
-        "schedule_status": row["schedule_status"],
-        "shift_start": (
-            row["shift_start"].isoformat()
-            if row["shift_start"] is not None
-            else None
-        ),
-        "shift_end": (
-            row["shift_end"].isoformat()
-            if row["shift_end"] is not None
-            else None
-        ),
-        "is_manual_change": bool(row["is_manual_change"]),
-        "created_at": (
-            row["created_at"].isoformat()
-            if row["created_at"] is not None
-            else None
-        ),
-        "employee": {
-            "employee_id": int(row["employee_id"]),
-            "employee_code": row["employee_code"],
-            "full_name": row["employee_full_name"],
-            "status": row["employee_status"],
-        },
-        "assignment": {
-            "assignment_id": int(row["assignment_id"]),
-            "start_date": row["assignment_start_date"].isoformat(),
-            "end_date": (
-                row["assignment_end_date"].isoformat()
-                if row["assignment_end_date"] is not None
-                else None
-            ),
-            "status": row["assignment_status"],
-        },
-        "process": {
-            "process_id": int(row["process_id"]),
-            "process_code": row["process_code"],
-            "process_name": row["process_name"],
-            "status": row["process_status"],
-        },
-        "brand": {
-            "brand_id": int(row["brand_id"]),
-            "brand_code": row["brand_code"],
-            "brand_name": row["brand_name"],
-            "status": row["brand_status"],
-        },
-    }
-
-
-def get_roster_entries(
-    db: Session,
-    roster_id: int,
-    roster_date: date | datetime | str | None = None,
-    start_date: date | datetime | str | None = None,
-    end_date: date | datetime | str | None = None,
-    employee_id: int | None = None,
-    process_id: int | None = None,
-    brand_id: int | None = None,
-    schedule_status: str | None = None,
-    page: int = 1,
-    page_size: int = 50,
-) -> dict[str, Any]:
-    """
-    Read-only paginated retrieval of roster entries for a roster (Draft, Published,
-    Finalised, or Archived), with database-level filtering and joined employee,
-    assignment, process, and brand metadata.
-    """
-    if db is None:
-        raise ValueError("Database session must not be None.")
-    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
-        raise ValueError("roster_id must be a positive integer.")
-
-    validated_employee_id = _validate_optional_positive_int(employee_id, "employee_id")
-    validated_process_id = _validate_optional_positive_int(process_id, "process_id")
-    validated_brand_id = _validate_optional_positive_int(brand_id, "brand_id")
-
-    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-        raise ValueError("page must be an integer >= 1.")
-    if (
-        not isinstance(page_size, int)
-        or isinstance(page_size, bool)
-        or page_size < 1
-        or page_size > 200
-    ):
-        raise ValueError("page_size must be an integer between 1 and 200.")
-
-    parsed_roster_date = (
-        _parse_roster_date(roster_date) if roster_date is not None else None
-    )
-    parsed_start_date = (
-        _parse_roster_date(start_date) if start_date is not None else None
-    )
-    parsed_end_date = (
-        _parse_roster_date(end_date) if end_date is not None else None
-    )
-
-    if parsed_roster_date is not None and (
-        parsed_start_date is not None or parsed_end_date is not None
-    ):
-        raise ValueError("roster_date cannot be combined with start_date or end_date.")
-    if (
-        parsed_start_date is not None
-        and parsed_end_date is not None
-        and parsed_end_date < parsed_start_date
-    ):
-        raise ValueError("end_date cannot be earlier than start_date.")
-
-    canonical_schedule_status: str | None = None
-    if schedule_status is not None:
-        if not isinstance(schedule_status, str):
-            raise ValueError("schedule_status must be a non-empty string.")
-        normalized_status = _normalize_status(schedule_status)
-        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(normalized_status)
-        if canonical_schedule_status is None:
-            allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
-            raise ValueError(
-                f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
-            )
-
-    caller_had_transaction = db.in_transaction()
-
-    try:
-        # 1. Fetch parent roster metadata (all statuses permitted)
-        roster_row = (
-            db.execute(
-                text(
-                    """
-                    SELECT roster_id, month, year, version, status
-                    FROM rosters
-                    WHERE roster_id = :roster_id
-                    """
-                ),
-                {"roster_id": roster_id},
-            )
-            .mappings()
-            .first()
-        )
-        if roster_row is None:
-            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
-
-        roster_month = int(roster_row["month"])
-        roster_year = int(roster_row["year"])
-        roster_version = int(roster_row["version"])
-        roster_status = roster_row.get("status")
-
-        # Validate every supplied date belongs to the target roster's month and year
-        for field_label, dt_val in (
-            ("roster_date", parsed_roster_date),
-            ("start_date", parsed_start_date),
-            ("end_date", parsed_end_date),
-        ):
-            if dt_val is not None and (
-                dt_val.month != roster_month or dt_val.year != roster_year
-            ):
-                raise ValueError(
-                    f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
-                    f"match requested {field_label} ({dt_val.year:04d}-{dt_val.month:02d})."
-                )
-
-        from_joins_sql = """
-            FROM roster_entries re
-            INNER JOIN employees e ON e.employee_id = re.employee_id
-            INNER JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
-            INNER JOIN processes p ON p.process_id = ea.process_id
-            INNER JOIN brands b ON b.brand_id = ea.brand_id
-        """
-        where_sql, base_params = _build_roster_entries_filter_clause(
-            roster_id=roster_id,
-            parsed_roster_date=parsed_roster_date,
-            parsed_start_date=parsed_start_date,
-            parsed_end_date=parsed_end_date,
-            employee_id=validated_employee_id,
-            process_id=validated_process_id,
-            brand_id=validated_brand_id,
-            canonical_schedule_status=canonical_schedule_status,
-        )
-
-        # 2. Separate COUNT(*) query so out-of-range pages still preserve accurate totals
-        total_count = int(
-            db.execute(
-                text(f"SELECT COUNT(*) {from_joins_sql} WHERE {where_sql}"),
-                base_params,
-            ).scalar_one()
-        )
-
-        offset = (page - 1) * page_size
-        page_params = {
-            **base_params,
-            "limit": page_size,
-            "offset": offset,
-        }
-
-        # 3. Single joined paginated query with deterministic tie-breaking ordering
-        entry_rows = (
-            db.execute(
-                text(
-                    f"""
-                    SELECT
-                        re.entry_id,
-                        re.roster_id,
-                        re.roster_date,
-                        re.schedule_status,
-                        re.shift_start,
-                        re.shift_end,
-                        re.is_manual_change,
-                        re.created_at,
-                        e.employee_id,
-                        e.employee_code,
-                        e.full_name   AS employee_full_name,
-                        e.status      AS employee_status,
-                        ea.assignment_id,
-                        ea.start_date AS assignment_start_date,
-                        ea.end_date   AS assignment_end_date,
-                        ea.status     AS assignment_status,
-                        p.process_id,
-                        p.process_code,
-                        p.process_name,
-                        p.status      AS process_status,
-                        b.brand_id,
-                        b.brand_code,
-                        b.brand_name,
-                        b.status      AS brand_status
-                    {from_joins_sql}
-                    WHERE {where_sql}
-                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
-                    LIMIT :limit OFFSET :offset
-                    """
-                ),
-                page_params,
-            )
-            .mappings()
-            .all()
-        )
-
-        entries = [
-            _serialize_roster_entry_detail_row(dict(row)) for row in entry_rows
-        ]
-        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
-        has_next = page < total_pages
-        has_previous = total_count > 0 and page > 1
-
-        return {
-            "roster_id": roster_id,
-            "month": roster_month,
-            "year": roster_year,
-            "version": roster_version,
-            "roster_status": roster_status,
-            "page": page,
-            "page_size": page_size,
-            "total_count": total_count,
-            "total_pages": total_pages,
-            "has_next": has_next,
-            "has_previous": has_previous,
-            "entries": entries,
-            "message": (
-                f"Retrieved {len(entries)} roster "
-                f"{'entry' if len(entries) == 1 else 'entries'}."
-                if entries
-                else "No roster entries matched the specified criteria."
-            ),
-        }
-
-    except (
-        ProcessNotFoundError,
-        RosterNotFoundError,
-        RosterEntryNotFoundError,
-        DraftRosterRequiredError,
-        LookupError,
-        ValueError,
-    ):
-        raise
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Database error retrieving roster entries roster_id=%s",
-            roster_id,
-        )
-        raise RuntimeError(
-            "Failed to retrieve roster entries from the database."
-        ) from exc
-    finally:
-        if not caller_had_transaction and db.in_transaction():
-            db.rollback()
 
 
 # =============================================================================
@@ -4219,6 +3543,57 @@ def _insert_roster_entry_audit(
     return int(audit_row["audit_id"]), audit_row["changed_at"]
 
 
+def _build_working_entry_lock_key(
+    roster_id: int,
+    employee_id: int,
+    roster_date: date,
+) -> tuple[int, int]:
+    """
+    Derive a deterministic, cross-process stable two-part signed 32-bit key
+    for PostgreSQL pg_advisory_xact_lock(integer, integer) from SHA-256.
+    """
+    canonical = (
+        f"smart_roster:m6:working_entry:v1:{roster_id}:{employee_id}:{roster_date.isoformat()}"
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).digest()
+    return struct.unpack(">ii", digest[:8])
+
+
+def _acquire_working_entry_advisory_locks(
+    db: Session,
+    targets: list[tuple[int, int, date]],
+) -> list[tuple[int, int]]:
+    """
+    Acquire PostgreSQL transaction-level advisory locks for one or more
+    (roster_id, employee_id, roster_date) Working keys in sorted deterministic order.
+    """
+    lock_keys = sorted(
+        {
+            _build_working_entry_lock_key(roster_id, employee_id, target_date)
+            for roster_id, employee_id, target_date in targets
+        }
+    )
+    for lock_key_1, lock_key_2 in lock_keys:
+        db.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                "CAST(:lock_key_1 AS integer), "
+                "CAST(:lock_key_2 AS integer))"
+            ),
+            {"lock_key_1": lock_key_1, "lock_key_2": lock_key_2},
+        )
+    return lock_keys
+
+
+def _is_duplicate_roster_assignment_integrity_error(exc: IntegrityError) -> bool:
+    """Return True only for PostgreSQL unique_roster_assignment_date (23505) violations."""
+    orig = getattr(exc, "orig", None)
+    pgcode = getattr(orig, "pgcode", None)
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    return pgcode == "23505" and constraint_name == "unique_roster_assignment_date"
+
+
 def create_roster_entry(
     db: Session,
     roster_id: int,
@@ -4269,113 +3644,136 @@ def create_roster_entry(
     normalized_changed_by = _normalize_changed_by(changed_by)
 
     caller_had_transaction = db.in_transaction()
-    nested_entered = False
     nested_rolled_back = False
+    savepoint = None
+    resolved_roster_id: int | None = None
 
     try:
         try:
-            with db.begin_nested():
-                nested_entered = True
+            savepoint = db.begin_nested()
 
-                # 1. Confirm roster exists, is Draft, and matches roster_date month/year
-                resolved_roster_id = _resolve_target_roster_id(
-                    db, parsed_date, roster_id, "allocation"
-                )
-                assert resolved_roster_id is not None
+            # 1. Confirm roster exists, is Draft, and matches roster_date month/year
+            resolved_roster_id = _resolve_target_roster_id(
+                db, parsed_date, roster_id, "allocation"
+            )
+            assert resolved_roster_id is not None
 
-                # 2-3. Confirm active employee and matching active assignment valid on date
-                process = _validate_employee_and_assignment_target(
+            # 2-3. Confirm active employee and matching active assignment valid on date
+            process = _validate_employee_and_assignment_target(
+                db,
+                employee_id=employee_id,
+                assignment_id=assignment_id,
+                parsed_date=parsed_date,
+            )
+
+            # Serialize concurrent Working assignments on the same (roster, employee, date)
+            if normalized_schedule_status == "working":
+                _acquire_working_entry_advisory_locks(
                     db,
-                    employee_id=employee_id,
-                    assignment_id=assignment_id,
-                    parsed_date=parsed_date,
+                    [(resolved_roster_id, employee_id, parsed_date)],
                 )
 
-                # 4. Reject duplicate (roster_id, assignment_id, roster_date) across all statuses
-                _ensure_unique_roster_assignment_date(
-                    db,
-                    roster_id=resolved_roster_id,
-                    assignment_id=assignment_id,
-                    parsed_date=parsed_date,
-                )
+            # 4. Reject duplicate (roster_id, assignment_id, roster_date) across all statuses
+            _ensure_unique_roster_assignment_date(
+                db,
+                roster_id=resolved_roster_id,
+                assignment_id=assignment_id,
+                parsed_date=parsed_date,
+            )
 
-                # 5. Status-specific checks
-                _validate_target_entry_rules(
-                    db,
-                    roster_id=resolved_roster_id,
-                    employee_id=employee_id,
-                    assignment_id=assignment_id,
-                    process=process,
-                    parsed_date=parsed_date,
-                    normalized_schedule_status=normalized_schedule_status,
-                )
+            # 5. Status-specific checks
+            _validate_target_entry_rules(
+                db,
+                roster_id=resolved_roster_id,
+                employee_id=employee_id,
+                assignment_id=assignment_id,
+                process=process,
+                parsed_date=parsed_date,
+                normalized_schedule_status=normalized_schedule_status,
+            )
 
-                # 6. Insert roster entry with is_manual_change = TRUE
-                created_row = (
-                    db.execute(
-                        text(
-                            """
-                            INSERT INTO roster_entries (
-                                roster_id,
-                                employee_id,
-                                assignment_id,
-                                roster_date,
-                                schedule_status,
-                                shift_start,
-                                shift_end,
-                                is_manual_change
-                            )
-                            VALUES (
-                                :roster_id,
-                                :employee_id,
-                                :assignment_id,
-                                :roster_date,
-                                :schedule_status,
-                                :shift_start,
-                                :shift_end,
-                                TRUE
-                            )
-                            RETURNING entry_id,
-                                      roster_id,
-                                      employee_id,
-                                      assignment_id,
-                                      roster_date,
-                                      schedule_status,
-                                      shift_start,
-                                      shift_end,
-                                      is_manual_change,
-                                      created_at
-                            """
-                        ),
-                        {
-                            "roster_id": resolved_roster_id,
-                            "employee_id": employee_id,
-                            "assignment_id": assignment_id,
-                            "roster_date": parsed_date,
-                            "schedule_status": canonical_schedule_status,
-                            "shift_start": parsed_shift_start,
-                            "shift_end": parsed_shift_end,
-                        },
-                    )
-                    .mappings()
-                    .one()
+            # 6. Insert roster entry with is_manual_change = TRUE
+            created_row = (
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO roster_entries (
+                            roster_id,
+                            employee_id,
+                            assignment_id,
+                            roster_date,
+                            schedule_status,
+                            shift_start,
+                            shift_end,
+                            is_manual_change
+                        )
+                        VALUES (
+                            :roster_id,
+                            :employee_id,
+                            :assignment_id,
+                            :roster_date,
+                            :schedule_status,
+                            :shift_start,
+                            :shift_end,
+                            TRUE
+                        )
+                        RETURNING entry_id,
+                                  roster_id,
+                                  employee_id,
+                                  assignment_id,
+                                  roster_date,
+                                  schedule_status,
+                                  shift_start,
+                                  shift_end,
+                                  is_manual_change,
+                                  created_at
+                        """
+                    ),
+                    {
+                        "roster_id": resolved_roster_id,
+                        "employee_id": employee_id,
+                        "assignment_id": assignment_id,
+                        "roster_date": parsed_date,
+                        "schedule_status": canonical_schedule_status,
+                        "shift_start": parsed_shift_start,
+                        "shift_end": parsed_shift_end,
+                    },
                 )
-                entry_id = int(created_row["entry_id"])
-                new_values = _serialize_roster_entry_snapshot(dict(created_row))
+                .mappings()
+                .one()
+            )
+            entry_id = int(created_row["entry_id"])
+            new_values = _serialize_roster_entry_snapshot(dict(created_row))
 
-                # 7. Insert CREATE audit record in the same transaction
-                audit_id, changed_at = _insert_roster_entry_audit(
-                    db,
-                    roster_id=resolved_roster_id,
-                    entry_id=entry_id,
-                    change_action="CREATE",
-                    old_values=None,
-                    new_values=new_values,
-                    changed_by=normalized_changed_by,
+            # 7. Insert CREATE audit record in the same savepoint/transaction
+            audit_id, changed_at = _insert_roster_entry_audit(
+                db,
+                roster_id=resolved_roster_id,
+                entry_id=entry_id,
+                change_action="CREATE",
+                old_values=None,
+                new_values=new_values,
+                changed_by=normalized_changed_by,
+            )
+
+            savepoint.commit()
+
+        except IntegrityError as exc:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            if _is_duplicate_roster_assignment_integrity_error(exc):
+                target_roster_id = (
+                    resolved_roster_id if resolved_roster_id is not None else roster_id
                 )
-
+                raise DuplicateRosterEntryError(
+                    f"Roster {target_roster_id} already has an entry for "
+                    f"assignment {assignment_id} on {parsed_date.isoformat()}."
+                ) from exc
+            raise
         except Exception:
-            if nested_entered:
+            if savepoint is not None:
+                savepoint.rollback()
                 nested_rolled_back = True
             raise
 
@@ -4396,6 +3794,7 @@ def create_roster_entry(
         RosterNotFoundError,
         RosterEntryNotFoundError,
         DraftRosterRequiredError,
+        DuplicateRosterEntryError,
         LookupError,
         ValueError,
     ):
@@ -4419,688 +3818,6 @@ def create_roster_entry(
         if not nested_rolled_back or not caller_had_transaction:
             db.rollback()
         raise
-
-
-def _validate_optional_positive_int(
-    value: int | None,
-    field_name: str,
-) -> int | None:
-    """Validate an optional positive integer filter (rejecting booleans and <= 0)."""
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{field_name} must be a positive integer.")
-    return value
-
-
-def _build_roster_entries_filter_clause(
-    *,
-    roster_id: int,
-    parsed_roster_date: date | None,
-    parsed_start_date: date | None,
-    parsed_end_date: date | None,
-    employee_id: int | None,
-    process_id: int | None,
-    brand_id: int | None,
-    canonical_schedule_status: str | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build shared SQL WHERE predicates and parameters for count and page queries."""
-    conditions = ["re.roster_id = :roster_id"]
-    params: dict[str, Any] = {"roster_id": roster_id}
-
-    if parsed_roster_date is not None:
-        conditions.append("re.roster_date = :roster_date")
-        params["roster_date"] = parsed_roster_date
-    if parsed_start_date is not None:
-        conditions.append("re.roster_date >= :start_date")
-        params["start_date"] = parsed_start_date
-    if parsed_end_date is not None:
-        conditions.append("re.roster_date <= :end_date")
-        params["end_date"] = parsed_end_date
-    if employee_id is not None:
-        conditions.append("re.employee_id = :employee_id")
-        params["employee_id"] = employee_id
-    if process_id is not None:
-        conditions.append("ea.process_id = :process_id")
-        params["process_id"] = process_id
-    if brand_id is not None:
-        conditions.append("ea.brand_id = :brand_id")
-        params["brand_id"] = brand_id
-    if canonical_schedule_status is not None:
-        conditions.append("re.schedule_status = :schedule_status")
-        params["schedule_status"] = canonical_schedule_status
-
-    return " AND ".join(conditions), params
-
-
-def _serialize_roster_entry_detail_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Map a single joined roster_entries row into nested API-compatible dictionaries."""
-    return {
-        "entry_id": int(row["entry_id"]),
-        "roster_id": int(row["roster_id"]),
-        "roster_date": row["roster_date"].isoformat(),
-        "schedule_status": row["schedule_status"],
-        "shift_start": (
-            row["shift_start"].isoformat()
-            if row["shift_start"] is not None
-            else None
-        ),
-        "shift_end": (
-            row["shift_end"].isoformat()
-            if row["shift_end"] is not None
-            else None
-        ),
-        "is_manual_change": bool(row["is_manual_change"]),
-        "created_at": (
-            row["created_at"].isoformat()
-            if row["created_at"] is not None
-            else None
-        ),
-        "employee": {
-            "employee_id": int(row["employee_id"]),
-            "employee_code": row["employee_code"],
-            "full_name": row["employee_full_name"],
-            "status": row["employee_status"],
-        },
-        "assignment": {
-            "assignment_id": int(row["assignment_id"]),
-            "start_date": row["assignment_start_date"].isoformat(),
-            "end_date": (
-                row["assignment_end_date"].isoformat()
-                if row["assignment_end_date"] is not None
-                else None
-            ),
-            "status": row["assignment_status"],
-        },
-        "process": {
-            "process_id": int(row["process_id"]),
-            "process_code": row["process_code"],
-            "process_name": row["process_name"],
-            "status": row["process_status"],
-        },
-        "brand": {
-            "brand_id": int(row["brand_id"]),
-            "brand_code": row["brand_code"],
-            "brand_name": row["brand_name"],
-            "status": row["brand_status"],
-        },
-    }
-
-
-def get_roster_entries(
-    db: Session,
-    roster_id: int,
-    roster_date: date | datetime | str | None = None,
-    start_date: date | datetime | str | None = None,
-    end_date: date | datetime | str | None = None,
-    employee_id: int | None = None,
-    process_id: int | None = None,
-    brand_id: int | None = None,
-    schedule_status: str | None = None,
-    page: int = 1,
-    page_size: int = 50,
-) -> dict[str, Any]:
-    """
-    Read-only paginated retrieval of roster entries for a roster (Draft, Published,
-    Finalised, or Archived), with database-level filtering and joined employee,
-    assignment, process, and brand metadata.
-    """
-    if db is None:
-        raise ValueError("Database session must not be None.")
-    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
-        raise ValueError("roster_id must be a positive integer.")
-
-    validated_employee_id = _validate_optional_positive_int(employee_id, "employee_id")
-    validated_process_id = _validate_optional_positive_int(process_id, "process_id")
-    validated_brand_id = _validate_optional_positive_int(brand_id, "brand_id")
-
-    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-        raise ValueError("page must be an integer >= 1.")
-    if (
-        not isinstance(page_size, int)
-        or isinstance(page_size, bool)
-        or page_size < 1
-        or page_size > 200
-    ):
-        raise ValueError("page_size must be an integer between 1 and 200.")
-
-    parsed_roster_date = (
-        _parse_roster_date(roster_date) if roster_date is not None else None
-    )
-    parsed_start_date = (
-        _parse_roster_date(start_date) if start_date is not None else None
-    )
-    parsed_end_date = (
-        _parse_roster_date(end_date) if end_date is not None else None
-    )
-
-    if parsed_roster_date is not None and (
-        parsed_start_date is not None or parsed_end_date is not None
-    ):
-        raise ValueError("roster_date cannot be combined with start_date or end_date.")
-    if (
-        parsed_start_date is not None
-        and parsed_end_date is not None
-        and parsed_end_date < parsed_start_date
-    ):
-        raise ValueError("end_date cannot be earlier than start_date.")
-
-    canonical_schedule_status: str | None = None
-    if schedule_status is not None:
-        if not isinstance(schedule_status, str):
-            raise ValueError("schedule_status must be a non-empty string.")
-        normalized_status = _normalize_status(schedule_status)
-        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(normalized_status)
-        if canonical_schedule_status is None:
-            allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
-            raise ValueError(
-                f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
-            )
-
-    caller_had_transaction = db.in_transaction()
-
-    try:
-        # 1. Fetch parent roster metadata (all statuses permitted)
-        roster_row = (
-            db.execute(
-                text(
-                    """
-                    SELECT roster_id, month, year, version, status
-                    FROM rosters
-                    WHERE roster_id = :roster_id
-                    """
-                ),
-                {"roster_id": roster_id},
-            )
-            .mappings()
-            .first()
-        )
-        if roster_row is None:
-            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
-
-        roster_month = int(roster_row["month"])
-        roster_year = int(roster_row["year"])
-        roster_version = int(roster_row["version"])
-        roster_status = roster_row.get("status")
-
-        # Validate every supplied date belongs to the target roster's month and year
-        for field_label, dt_val in (
-            ("roster_date", parsed_roster_date),
-            ("start_date", parsed_start_date),
-            ("end_date", parsed_end_date),
-        ):
-            if dt_val is not None and (
-                dt_val.month != roster_month or dt_val.year != roster_year
-            ):
-                raise ValueError(
-                    f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
-                    f"match requested {field_label} ({dt_val.year:04d}-{dt_val.month:02d})."
-                )
-
-        from_joins_sql = """
-            FROM roster_entries re
-            INNER JOIN employees e ON e.employee_id = re.employee_id
-            INNER JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
-            INNER JOIN processes p ON p.process_id = ea.process_id
-            INNER JOIN brands b ON b.brand_id = ea.brand_id
-        """
-        where_sql, base_params = _build_roster_entries_filter_clause(
-            roster_id=roster_id,
-            parsed_roster_date=parsed_roster_date,
-            parsed_start_date=parsed_start_date,
-            parsed_end_date=parsed_end_date,
-            employee_id=validated_employee_id,
-            process_id=validated_process_id,
-            brand_id=validated_brand_id,
-            canonical_schedule_status=canonical_schedule_status,
-        )
-
-        # 2. Separate COUNT(*) query so out-of-range pages still preserve accurate totals
-        total_count = int(
-            db.execute(
-                text(f"SELECT COUNT(*) {from_joins_sql} WHERE {where_sql}"),
-                base_params,
-            ).scalar_one()
-        )
-
-        offset = (page - 1) * page_size
-        page_params = {
-            **base_params,
-            "limit": page_size,
-            "offset": offset,
-        }
-
-        # 3. Single joined paginated query with deterministic tie-breaking ordering
-        entry_rows = (
-            db.execute(
-                text(
-                    f"""
-                    SELECT
-                        re.entry_id,
-                        re.roster_id,
-                        re.roster_date,
-                        re.schedule_status,
-                        re.shift_start,
-                        re.shift_end,
-                        re.is_manual_change,
-                        re.created_at,
-                        e.employee_id,
-                        e.employee_code,
-                        e.full_name   AS employee_full_name,
-                        e.status      AS employee_status,
-                        ea.assignment_id,
-                        ea.start_date AS assignment_start_date,
-                        ea.end_date   AS assignment_end_date,
-                        ea.status     AS assignment_status,
-                        p.process_id,
-                        p.process_code,
-                        p.process_name,
-                        p.status      AS process_status,
-                        b.brand_id,
-                        b.brand_code,
-                        b.brand_name,
-                        b.status      AS brand_status
-                    {from_joins_sql}
-                    WHERE {where_sql}
-                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
-                    LIMIT :limit OFFSET :offset
-                    """
-                ),
-                page_params,
-            )
-            .mappings()
-            .all()
-        )
-
-        entries = [
-            _serialize_roster_entry_detail_row(dict(row)) for row in entry_rows
-        ]
-        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
-        has_next = page < total_pages
-        has_previous = total_count > 0 and page > 1
-
-        return {
-            "roster_id": roster_id,
-            "month": roster_month,
-            "year": roster_year,
-            "version": roster_version,
-            "roster_status": roster_status,
-            "page": page,
-            "page_size": page_size,
-            "total_count": total_count,
-            "total_pages": total_pages,
-            "has_next": has_next,
-            "has_previous": has_previous,
-            "entries": entries,
-            "message": (
-                f"Retrieved {len(entries)} roster "
-                f"{'entry' if len(entries) == 1 else 'entries'}."
-                if entries
-                else "No roster entries matched the specified criteria."
-            ),
-        }
-
-    except (
-        ProcessNotFoundError,
-        RosterNotFoundError,
-        RosterEntryNotFoundError,
-        DraftRosterRequiredError,
-        LookupError,
-        ValueError,
-    ):
-        raise
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Database error retrieving roster entries roster_id=%s",
-            roster_id,
-        )
-        raise RuntimeError(
-            "Failed to retrieve roster entries from the database."
-        ) from exc
-    finally:
-        if not caller_had_transaction and db.in_transaction():
-            db.rollback()
-
-
-def _validate_optional_positive_int(
-    value: int | None,
-    field_name: str,
-) -> int | None:
-    """Validate an optional positive integer filter (rejecting booleans and <= 0)."""
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{field_name} must be a positive integer.")
-    return value
-
-
-def _build_roster_entries_filter_clause(
-    *,
-    roster_id: int,
-    parsed_roster_date: date | None,
-    parsed_start_date: date | None,
-    parsed_end_date: date | None,
-    employee_id: int | None,
-    process_id: int | None,
-    brand_id: int | None,
-    canonical_schedule_status: str | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build shared SQL WHERE predicates and parameters for count and page queries."""
-    conditions = ["re.roster_id = :roster_id"]
-    params: dict[str, Any] = {"roster_id": roster_id}
-
-    if parsed_roster_date is not None:
-        conditions.append("re.roster_date = :roster_date")
-        params["roster_date"] = parsed_roster_date
-    if parsed_start_date is not None:
-        conditions.append("re.roster_date >= :start_date")
-        params["start_date"] = parsed_start_date
-    if parsed_end_date is not None:
-        conditions.append("re.roster_date <= :end_date")
-        params["end_date"] = parsed_end_date
-    if employee_id is not None:
-        conditions.append("re.employee_id = :employee_id")
-        params["employee_id"] = employee_id
-    if process_id is not None:
-        conditions.append("ea.process_id = :process_id")
-        params["process_id"] = process_id
-    if brand_id is not None:
-        conditions.append("ea.brand_id = :brand_id")
-        params["brand_id"] = brand_id
-    if canonical_schedule_status is not None:
-        conditions.append("re.schedule_status = :schedule_status")
-        params["schedule_status"] = canonical_schedule_status
-
-    return " AND ".join(conditions), params
-
-
-def _serialize_roster_entry_detail_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Map a single joined roster_entries row into nested API-compatible dictionaries."""
-    return {
-        "entry_id": int(row["entry_id"]),
-        "roster_id": int(row["roster_id"]),
-        "roster_date": row["roster_date"].isoformat(),
-        "schedule_status": row["schedule_status"],
-        "shift_start": (
-            row["shift_start"].isoformat()
-            if row["shift_start"] is not None
-            else None
-        ),
-        "shift_end": (
-            row["shift_end"].isoformat()
-            if row["shift_end"] is not None
-            else None
-        ),
-        "is_manual_change": bool(row["is_manual_change"]),
-        "created_at": (
-            row["created_at"].isoformat()
-            if row["created_at"] is not None
-            else None
-        ),
-        "employee": {
-            "employee_id": int(row["employee_id"]),
-            "employee_code": row["employee_code"],
-            "full_name": row["employee_full_name"],
-            "status": row["employee_status"],
-        },
-        "assignment": {
-            "assignment_id": int(row["assignment_id"]),
-            "start_date": row["assignment_start_date"].isoformat(),
-            "end_date": (
-                row["assignment_end_date"].isoformat()
-                if row["assignment_end_date"] is not None
-                else None
-            ),
-            "status": row["assignment_status"],
-        },
-        "process": {
-            "process_id": int(row["process_id"]),
-            "process_code": row["process_code"],
-            "process_name": row["process_name"],
-            "status": row["process_status"],
-        },
-        "brand": {
-            "brand_id": int(row["brand_id"]),
-            "brand_code": row["brand_code"],
-            "brand_name": row["brand_name"],
-            "status": row["brand_status"],
-        },
-    }
-
-
-def get_roster_entries(
-    db: Session,
-    roster_id: int,
-    roster_date: date | datetime | str | None = None,
-    start_date: date | datetime | str | None = None,
-    end_date: date | datetime | str | None = None,
-    employee_id: int | None = None,
-    process_id: int | None = None,
-    brand_id: int | None = None,
-    schedule_status: str | None = None,
-    page: int = 1,
-    page_size: int = 50,
-) -> dict[str, Any]:
-    """
-    Read-only paginated retrieval of roster entries for a roster (Draft, Published,
-    Finalised, or Archived), with database-level filtering and joined employee,
-    assignment, process, and brand metadata.
-    """
-    if db is None:
-        raise ValueError("Database session must not be None.")
-    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
-        raise ValueError("roster_id must be a positive integer.")
-
-    validated_employee_id = _validate_optional_positive_int(employee_id, "employee_id")
-    validated_process_id = _validate_optional_positive_int(process_id, "process_id")
-    validated_brand_id = _validate_optional_positive_int(brand_id, "brand_id")
-
-    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-        raise ValueError("page must be an integer >= 1.")
-    if (
-        not isinstance(page_size, int)
-        or isinstance(page_size, bool)
-        or page_size < 1
-        or page_size > 200
-    ):
-        raise ValueError("page_size must be an integer between 1 and 200.")
-
-    parsed_roster_date = (
-        _parse_roster_date(roster_date) if roster_date is not None else None
-    )
-    parsed_start_date = (
-        _parse_roster_date(start_date) if start_date is not None else None
-    )
-    parsed_end_date = (
-        _parse_roster_date(end_date) if end_date is not None else None
-    )
-
-    if parsed_roster_date is not None and (
-        parsed_start_date is not None or parsed_end_date is not None
-    ):
-        raise ValueError("roster_date cannot be combined with start_date or end_date.")
-    if (
-        parsed_start_date is not None
-        and parsed_end_date is not None
-        and parsed_end_date < parsed_start_date
-    ):
-        raise ValueError("end_date cannot be earlier than start_date.")
-
-    canonical_schedule_status: str | None = None
-    if schedule_status is not None:
-        if not isinstance(schedule_status, str):
-            raise ValueError("schedule_status must be a non-empty string.")
-        normalized_status = _normalize_status(schedule_status)
-        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(normalized_status)
-        if canonical_schedule_status is None:
-            allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
-            raise ValueError(
-                f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
-            )
-
-    caller_had_transaction = db.in_transaction()
-
-    try:
-        # 1. Fetch parent roster metadata (all statuses permitted)
-        roster_row = (
-            db.execute(
-                text(
-                    """
-                    SELECT roster_id, month, year, version, status
-                    FROM rosters
-                    WHERE roster_id = :roster_id
-                    """
-                ),
-                {"roster_id": roster_id},
-            )
-            .mappings()
-            .first()
-        )
-        if roster_row is None:
-            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
-
-        roster_month = int(roster_row["month"])
-        roster_year = int(roster_row["year"])
-        roster_version = int(roster_row["version"])
-        roster_status = roster_row.get("status")
-
-        # Validate every supplied date belongs to the target roster's month and year
-        for field_label, dt_val in (
-            ("roster_date", parsed_roster_date),
-            ("start_date", parsed_start_date),
-            ("end_date", parsed_end_date),
-        ):
-            if dt_val is not None and (
-                dt_val.month != roster_month or dt_val.year != roster_year
-            ):
-                raise ValueError(
-                    f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
-                    f"match requested {field_label} ({dt_val.year:04d}-{dt_val.month:02d})."
-                )
-
-        from_joins_sql = """
-            FROM roster_entries re
-            INNER JOIN employees e ON e.employee_id = re.employee_id
-            INNER JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
-            INNER JOIN processes p ON p.process_id = ea.process_id
-            INNER JOIN brands b ON b.brand_id = ea.brand_id
-        """
-        where_sql, base_params = _build_roster_entries_filter_clause(
-            roster_id=roster_id,
-            parsed_roster_date=parsed_roster_date,
-            parsed_start_date=parsed_start_date,
-            parsed_end_date=parsed_end_date,
-            employee_id=validated_employee_id,
-            process_id=validated_process_id,
-            brand_id=validated_brand_id,
-            canonical_schedule_status=canonical_schedule_status,
-        )
-
-        # 2. Separate COUNT(*) query so out-of-range pages still preserve accurate totals
-        total_count = int(
-            db.execute(
-                text(f"SELECT COUNT(*) {from_joins_sql} WHERE {where_sql}"),
-                base_params,
-            ).scalar_one()
-        )
-
-        offset = (page - 1) * page_size
-        page_params = {
-            **base_params,
-            "limit": page_size,
-            "offset": offset,
-        }
-
-        # 3. Single joined paginated query with deterministic tie-breaking ordering
-        entry_rows = (
-            db.execute(
-                text(
-                    f"""
-                    SELECT
-                        re.entry_id,
-                        re.roster_id,
-                        re.roster_date,
-                        re.schedule_status,
-                        re.shift_start,
-                        re.shift_end,
-                        re.is_manual_change,
-                        re.created_at,
-                        e.employee_id,
-                        e.employee_code,
-                        e.full_name   AS employee_full_name,
-                        e.status      AS employee_status,
-                        ea.assignment_id,
-                        ea.start_date AS assignment_start_date,
-                        ea.end_date   AS assignment_end_date,
-                        ea.status     AS assignment_status,
-                        p.process_id,
-                        p.process_code,
-                        p.process_name,
-                        p.status      AS process_status,
-                        b.brand_id,
-                        b.brand_code,
-                        b.brand_name,
-                        b.status      AS brand_status
-                    {from_joins_sql}
-                    WHERE {where_sql}
-                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
-                    LIMIT :limit OFFSET :offset
-                    """
-                ),
-                page_params,
-            )
-            .mappings()
-            .all()
-        )
-
-        entries = [
-            _serialize_roster_entry_detail_row(dict(row)) for row in entry_rows
-        ]
-        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
-        has_next = page < total_pages
-        has_previous = total_count > 0 and page > 1
-
-        return {
-            "roster_id": roster_id,
-            "month": roster_month,
-            "year": roster_year,
-            "version": roster_version,
-            "roster_status": roster_status,
-            "page": page,
-            "page_size": page_size,
-            "total_count": total_count,
-            "total_pages": total_pages,
-            "has_next": has_next,
-            "has_previous": has_previous,
-            "entries": entries,
-            "message": (
-                f"Retrieved {len(entries)} roster "
-                f"{'entry' if len(entries) == 1 else 'entries'}."
-                if entries
-                else "No roster entries matched the specified criteria."
-            ),
-        }
-
-    except (
-        ProcessNotFoundError,
-        RosterNotFoundError,
-        RosterEntryNotFoundError,
-        DraftRosterRequiredError,
-        LookupError,
-        ValueError,
-    ):
-        raise
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Database error retrieving roster entries roster_id=%s",
-            roster_id,
-        )
-        raise RuntimeError(
-            "Failed to retrieve roster entries from the database."
-        ) from exc
-    finally:
-        if not caller_had_transaction and db.in_transaction():
-            db.rollback()
 
 
 def update_roster_entry(
@@ -5191,13 +3908,16 @@ def update_roster_entry(
     caller_had_transaction = db.in_transaction()
     nested_rolled_back = False
     savepoint = None
+    existing_roster_id: int | None = None
+    final_assignment_id: int | None = None
+    final_date: date | None = None
 
     try:
         try:
             savepoint = db.begin_nested()
 
-            # Step B: Fetch existing entry + roster metadata
-            existing_entry = _get_roster_entry(db, entry_id)
+            # Step B: Fetch and lock existing entry + roster metadata
+            existing_entry = _get_roster_entry(db, entry_id, for_update=True)
             existing_roster_id = int(existing_entry["roster_id"])
 
             # Step C: Only Draft rosters may be edited
@@ -5267,13 +3987,38 @@ def update_roster_entry(
             )
             assert resolved_roster_id == existing_roster_id
 
-            # Step E & F: Validate complete final entry and exclude entry_id from self-conflict
+            # Step E & F: Validate complete final entry and acquire sorted Working advisory locks
             process = _validate_employee_and_assignment_target(
                 db,
                 employee_id=final_employee_id,
                 assignment_id=final_assignment_id,
                 parsed_date=final_date,
             )
+
+            old_is_working = (
+                _normalize_status(existing_entry.get("schedule_status")) == "working"
+            )
+            new_is_working = final_normalized_status == "working"
+            lock_targets: list[tuple[int, int, date]] = []
+            if old_is_working:
+                lock_targets.append(
+                    (
+                        existing_roster_id,
+                        int(existing_entry["employee_id"]),
+                        existing_entry["roster_date"],
+                    )
+                )
+            if new_is_working:
+                lock_targets.append(
+                    (
+                        existing_roster_id,
+                        final_employee_id,
+                        final_date,
+                    )
+                )
+            if lock_targets:
+                _acquire_working_entry_advisory_locks(db, lock_targets)
+
             _ensure_unique_roster_assignment_date(
                 db,
                 roster_id=existing_roster_id,
@@ -5332,8 +4077,12 @@ def update_roster_entry(
                     },
                 )
                 .mappings()
-                .one()
+                .first()
             )
+            if updated_row is None:
+                raise RosterEntryNotFoundError(
+                    f"Roster entry with ID {entry_id} was not found."
+                )
             new_values = _serialize_roster_entry_snapshot(dict(updated_row))
 
             # Step I: Insert UPDATE audit record in the same savepoint/transaction
@@ -5349,6 +4098,19 @@ def update_roster_entry(
 
             savepoint.commit()
 
+        except IntegrityError as exc:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            if _is_duplicate_roster_assignment_integrity_error(exc):
+                date_str = (
+                    final_date.isoformat() if final_date is not None else "requested date"
+                )
+                raise DuplicateRosterEntryError(
+                    f"Roster {existing_roster_id} already has an entry for "
+                    f"assignment {final_assignment_id} on {date_str}."
+                ) from exc
+            raise
         except Exception:
             if savepoint is not None:
                 savepoint.rollback()
@@ -5372,6 +4134,7 @@ def update_roster_entry(
         RosterNotFoundError,
         RosterEntryNotFoundError,
         DraftRosterRequiredError,
+        DuplicateRosterEntryError,
         LookupError,
         ValueError,
     ):
@@ -5392,347 +4155,6 @@ def update_roster_entry(
         if not nested_rolled_back or not caller_had_transaction:
             db.rollback()
         raise
-
-
-def _validate_optional_positive_int(
-    value: int | None,
-    field_name: str,
-) -> int | None:
-    """Validate an optional positive integer filter (rejecting booleans and <= 0)."""
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{field_name} must be a positive integer.")
-    return value
-
-
-def _build_roster_entries_filter_clause(
-    *,
-    roster_id: int,
-    parsed_roster_date: date | None,
-    parsed_start_date: date | None,
-    parsed_end_date: date | None,
-    employee_id: int | None,
-    process_id: int | None,
-    brand_id: int | None,
-    canonical_schedule_status: str | None,
-) -> tuple[str, dict[str, Any]]:
-    """Build shared SQL WHERE predicates and parameters for count and page queries."""
-    conditions = ["re.roster_id = :roster_id"]
-    params: dict[str, Any] = {"roster_id": roster_id}
-
-    if parsed_roster_date is not None:
-        conditions.append("re.roster_date = :roster_date")
-        params["roster_date"] = parsed_roster_date
-    if parsed_start_date is not None:
-        conditions.append("re.roster_date >= :start_date")
-        params["start_date"] = parsed_start_date
-    if parsed_end_date is not None:
-        conditions.append("re.roster_date <= :end_date")
-        params["end_date"] = parsed_end_date
-    if employee_id is not None:
-        conditions.append("re.employee_id = :employee_id")
-        params["employee_id"] = employee_id
-    if process_id is not None:
-        conditions.append("ea.process_id = :process_id")
-        params["process_id"] = process_id
-    if brand_id is not None:
-        conditions.append("ea.brand_id = :brand_id")
-        params["brand_id"] = brand_id
-    if canonical_schedule_status is not None:
-        conditions.append("re.schedule_status = :schedule_status")
-        params["schedule_status"] = canonical_schedule_status
-
-    return " AND ".join(conditions), params
-
-
-def _serialize_roster_entry_detail_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Map a single joined roster_entries row into nested API-compatible dictionaries."""
-    return {
-        "entry_id": int(row["entry_id"]),
-        "roster_id": int(row["roster_id"]),
-        "roster_date": row["roster_date"].isoformat(),
-        "schedule_status": row["schedule_status"],
-        "shift_start": (
-            row["shift_start"].isoformat()
-            if row["shift_start"] is not None
-            else None
-        ),
-        "shift_end": (
-            row["shift_end"].isoformat()
-            if row["shift_end"] is not None
-            else None
-        ),
-        "is_manual_change": bool(row["is_manual_change"]),
-        "created_at": (
-            row["created_at"].isoformat()
-            if row["created_at"] is not None
-            else None
-        ),
-        "employee": {
-            "employee_id": int(row["employee_id"]),
-            "employee_code": row["employee_code"],
-            "full_name": row["employee_full_name"],
-            "status": row["employee_status"],
-        },
-        "assignment": {
-            "assignment_id": int(row["assignment_id"]),
-            "start_date": row["assignment_start_date"].isoformat(),
-            "end_date": (
-                row["assignment_end_date"].isoformat()
-                if row["assignment_end_date"] is not None
-                else None
-            ),
-            "status": row["assignment_status"],
-        },
-        "process": {
-            "process_id": int(row["process_id"]),
-            "process_code": row["process_code"],
-            "process_name": row["process_name"],
-            "status": row["process_status"],
-        },
-        "brand": {
-            "brand_id": int(row["brand_id"]),
-            "brand_code": row["brand_code"],
-            "brand_name": row["brand_name"],
-            "status": row["brand_status"],
-        },
-    }
-
-
-def get_roster_entries(
-    db: Session,
-    roster_id: int,
-    roster_date: date | datetime | str | None = None,
-    start_date: date | datetime | str | None = None,
-    end_date: date | datetime | str | None = None,
-    employee_id: int | None = None,
-    process_id: int | None = None,
-    brand_id: int | None = None,
-    schedule_status: str | None = None,
-    page: int = 1,
-    page_size: int = 50,
-) -> dict[str, Any]:
-    """
-    Read-only paginated retrieval of roster entries for a roster (Draft, Published,
-    Finalised, or Archived), with database-level filtering and joined employee,
-    assignment, process, and brand metadata.
-    """
-    if db is None:
-        raise ValueError("Database session must not be None.")
-    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
-        raise ValueError("roster_id must be a positive integer.")
-
-    validated_employee_id = _validate_optional_positive_int(employee_id, "employee_id")
-    validated_process_id = _validate_optional_positive_int(process_id, "process_id")
-    validated_brand_id = _validate_optional_positive_int(brand_id, "brand_id")
-
-    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-        raise ValueError("page must be an integer >= 1.")
-    if (
-        not isinstance(page_size, int)
-        or isinstance(page_size, bool)
-        or page_size < 1
-        or page_size > 200
-    ):
-        raise ValueError("page_size must be an integer between 1 and 200.")
-
-    parsed_roster_date = (
-        _parse_roster_date(roster_date) if roster_date is not None else None
-    )
-    parsed_start_date = (
-        _parse_roster_date(start_date) if start_date is not None else None
-    )
-    parsed_end_date = (
-        _parse_roster_date(end_date) if end_date is not None else None
-    )
-
-    if parsed_roster_date is not None and (
-        parsed_start_date is not None or parsed_end_date is not None
-    ):
-        raise ValueError("roster_date cannot be combined with start_date or end_date.")
-    if (
-        parsed_start_date is not None
-        and parsed_end_date is not None
-        and parsed_end_date < parsed_start_date
-    ):
-        raise ValueError("end_date cannot be earlier than start_date.")
-
-    canonical_schedule_status: str | None = None
-    if schedule_status is not None:
-        if not isinstance(schedule_status, str):
-            raise ValueError("schedule_status must be a non-empty string.")
-        normalized_status = _normalize_status(schedule_status)
-        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(normalized_status)
-        if canonical_schedule_status is None:
-            allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
-            raise ValueError(
-                f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
-            )
-
-    caller_had_transaction = db.in_transaction()
-
-    try:
-        # 1. Fetch parent roster metadata (all statuses permitted)
-        roster_row = (
-            db.execute(
-                text(
-                    """
-                    SELECT roster_id, month, year, version, status
-                    FROM rosters
-                    WHERE roster_id = :roster_id
-                    """
-                ),
-                {"roster_id": roster_id},
-            )
-            .mappings()
-            .first()
-        )
-        if roster_row is None:
-            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
-
-        roster_month = int(roster_row["month"])
-        roster_year = int(roster_row["year"])
-        roster_version = int(roster_row["version"])
-        roster_status = roster_row.get("status")
-
-        # Validate every supplied date belongs to the target roster's month and year
-        for field_label, dt_val in (
-            ("roster_date", parsed_roster_date),
-            ("start_date", parsed_start_date),
-            ("end_date", parsed_end_date),
-        ):
-            if dt_val is not None and (
-                dt_val.month != roster_month or dt_val.year != roster_year
-            ):
-                raise ValueError(
-                    f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
-                    f"match requested {field_label} ({dt_val.year:04d}-{dt_val.month:02d})."
-                )
-
-        from_joins_sql = """
-            FROM roster_entries re
-            INNER JOIN employees e ON e.employee_id = re.employee_id
-            INNER JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
-            INNER JOIN processes p ON p.process_id = ea.process_id
-            INNER JOIN brands b ON b.brand_id = ea.brand_id
-        """
-        where_sql, base_params = _build_roster_entries_filter_clause(
-            roster_id=roster_id,
-            parsed_roster_date=parsed_roster_date,
-            parsed_start_date=parsed_start_date,
-            parsed_end_date=parsed_end_date,
-            employee_id=validated_employee_id,
-            process_id=validated_process_id,
-            brand_id=validated_brand_id,
-            canonical_schedule_status=canonical_schedule_status,
-        )
-
-        # 2. Separate COUNT(*) query so out-of-range pages still preserve accurate totals
-        total_count = int(
-            db.execute(
-                text(f"SELECT COUNT(*) {from_joins_sql} WHERE {where_sql}"),
-                base_params,
-            ).scalar_one()
-        )
-
-        offset = (page - 1) * page_size
-        page_params = {
-            **base_params,
-            "limit": page_size,
-            "offset": offset,
-        }
-
-        # 3. Single joined paginated query with deterministic tie-breaking ordering
-        entry_rows = (
-            db.execute(
-                text(
-                    f"""
-                    SELECT
-                        re.entry_id,
-                        re.roster_id,
-                        re.roster_date,
-                        re.schedule_status,
-                        re.shift_start,
-                        re.shift_end,
-                        re.is_manual_change,
-                        re.created_at,
-                        e.employee_id,
-                        e.employee_code,
-                        e.full_name   AS employee_full_name,
-                        e.status      AS employee_status,
-                        ea.assignment_id,
-                        ea.start_date AS assignment_start_date,
-                        ea.end_date   AS assignment_end_date,
-                        ea.status     AS assignment_status,
-                        p.process_id,
-                        p.process_code,
-                        p.process_name,
-                        p.status      AS process_status,
-                        b.brand_id,
-                        b.brand_code,
-                        b.brand_name,
-                        b.status      AS brand_status
-                    {from_joins_sql}
-                    WHERE {where_sql}
-                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
-                    LIMIT :limit OFFSET :offset
-                    """
-                ),
-                page_params,
-            )
-            .mappings()
-            .all()
-        )
-
-        entries = [
-            _serialize_roster_entry_detail_row(dict(row)) for row in entry_rows
-        ]
-        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
-        has_next = page < total_pages
-        has_previous = total_count > 0 and page > 1
-
-        return {
-            "roster_id": roster_id,
-            "month": roster_month,
-            "year": roster_year,
-            "version": roster_version,
-            "roster_status": roster_status,
-            "page": page,
-            "page_size": page_size,
-            "total_count": total_count,
-            "total_pages": total_pages,
-            "has_next": has_next,
-            "has_previous": has_previous,
-            "entries": entries,
-            "message": (
-                f"Retrieved {len(entries)} roster "
-                f"{'entry' if len(entries) == 1 else 'entries'}."
-                if entries
-                else "No roster entries matched the specified criteria."
-            ),
-        }
-
-    except (
-        ProcessNotFoundError,
-        RosterNotFoundError,
-        RosterEntryNotFoundError,
-        DraftRosterRequiredError,
-        LookupError,
-        ValueError,
-    ):
-        raise
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Database error retrieving roster entries roster_id=%s",
-            roster_id,
-        )
-        raise RuntimeError(
-            "Failed to retrieve roster entries from the database."
-        ) from exc
-    finally:
-        if not caller_had_transaction and db.in_transaction():
-            db.rollback()
 
 
 def delete_roster_entry(

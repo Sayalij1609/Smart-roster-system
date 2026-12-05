@@ -3,12 +3,13 @@ import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.services.roster_service import (
     DraftRosterRequiredError,
+    DuplicateRosterEntryError,
     ProcessNotFoundError,
     RosterAlreadyPopulatedError,
     RosterEntryNotFoundError,
@@ -238,6 +239,8 @@ class RosterEntryCreateResponse(_RosterEntryMutationResponse):
 
 
 class RosterEntryUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     employee_id: int | None = Field(
         default=None,
         gt=0,
@@ -610,6 +613,8 @@ def add_manual_roster_entry(
         LookupError,
     ) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DuplicateRosterEntryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (DraftRosterRequiredError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -649,6 +654,8 @@ def update_manual_roster_entry(
         LookupError,
     ) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DuplicateRosterEntryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (DraftRosterRequiredError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

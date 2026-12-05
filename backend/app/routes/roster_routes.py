@@ -19,6 +19,7 @@ from app.services.roster_service import (
     generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
+    get_roster_entries,
     update_roster_entry,
     validate_daily_roster,
     validate_monthly_roster,
@@ -311,6 +312,65 @@ class RosterEntryDeleteResponse(BaseModel):
     change_action: str
     changed_by: str | None
     changed_at: str | None
+    message: str
+
+
+class RosterEntryEmployeeOut(BaseModel):
+    employee_id: int
+    employee_code: str
+    full_name: str
+    status: str | None
+
+
+class RosterEntryAssignmentOut(BaseModel):
+    assignment_id: int
+    start_date: str
+    end_date: str | None
+    status: str | None
+
+
+class RosterEntryProcessOut(BaseModel):
+    process_id: int
+    process_code: str
+    process_name: str
+    status: str | None
+
+
+class RosterEntryBrandOut(BaseModel):
+    brand_id: int
+    brand_code: str
+    brand_name: str
+    status: str | None
+
+
+class RosterEntryOut(BaseModel):
+    entry_id: int
+    roster_id: int
+    roster_date: str
+    schedule_status: str
+    shift_start: str | None
+    shift_end: str | None
+    is_manual_change: bool
+    created_at: str | None
+    employee: RosterEntryEmployeeOut
+    assignment: RosterEntryAssignmentOut
+    process: RosterEntryProcessOut
+    brand: RosterEntryBrandOut
+
+
+class RosterEntriesListResponse(BaseModel):
+    roster_id: int
+    month: int
+    year: int
+    version: int
+    roster_status: str | None
+    page: int
+    page_size: int
+    total_count: int
+    total_pages: int
+    has_next: bool
+    has_previous: bool
+    entries: list[RosterEntryOut]
     message: str
 
 
@@ -641,4 +701,90 @@ def delete_manual_roster_entry(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while deleting roster entry.",
+        ) from exc
+
+
+@router.get(
+    "/entries",
+    response_model=RosterEntriesListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve paginated roster entries with optional filters",
+)
+def list_roster_entries(
+    roster_id: int = Query(..., gt=0, description="Target roster ID"),
+    roster_date: date | None = Query(
+        default=None,
+        description="Optional exact roster date (YYYY-MM-DD)",
+    ),
+    start_date: date | None = Query(
+        default=None,
+        description="Optional inclusive start date (YYYY-MM-DD)",
+    ),
+    end_date: date | None = Query(
+        default=None,
+        description="Optional inclusive end date (YYYY-MM-DD)",
+    ),
+    employee_id: int | None = Query(
+        default=None,
+        gt=0,
+        description="Optional employee ID filter",
+    ),
+    process_id: int | None = Query(
+        default=None,
+        gt=0,
+        description="Optional process ID filter",
+    ),
+    brand_id: int | None = Query(
+        default=None,
+        gt=0,
+        description="Optional brand ID filter",
+    ),
+    schedule_status: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=30,
+        description="Optional schedule status filter",
+    ),
+    page: int = Query(default=1, ge=1, description="Page number (1-based)"),
+    page_size: int = Query(
+        default=50,
+        ge=1,
+        le=200,
+        description="Number of entries per page (1-200)",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 6 Phase 4 (Retrieve Roster Entries).
+    Returns read-only paginated entries joined with employee, assignment,
+    process, and brand metadata for any roster status.
+    """
+    try:
+        return get_roster_entries(
+            db=db,
+            roster_id=roster_id,
+            roster_date=roster_date,
+            start_date=start_date,
+            end_date=end_date,
+            employee_id=employee_id,
+            process_id=process_id,
+            brand_id=brand_id,
+            schedule_status=schedule_status,
+            page=page,
+            page_size=page_size,
+        )
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        LookupError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in GET /api/roster/entries")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while retrieving roster entries.",
         ) from exc

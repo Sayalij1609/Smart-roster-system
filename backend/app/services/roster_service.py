@@ -1,3 +1,4 @@
+import calendar
 from collections import deque
 from datetime import date, datetime, timedelta
 import logging
@@ -38,6 +39,10 @@ class RosterEntryNotFoundError(LookupError):
 
 class DraftRosterRequiredError(ValueError):
     """Raised when allocation is attempted without a valid Draft roster."""
+
+
+class RosterAlreadyPopulatedError(ValueError):
+    """Raised when monthly generation is attempted on a Draft roster that already has entries."""
 
 
 def _parse_roster_date(roster_date: date | datetime | str) -> date:
@@ -1585,13 +1590,49 @@ def _get_process_allocation_data(
     return process_data_list
 
 
+def _extract_history_working_dates(
+    allocation_history: dict[int, Any] | None,
+) -> dict[int, set[date]]:
+    """
+    Normalize in-memory preview allocation_history into {employee_id: set[date]}.
+
+    Supports either rich tracking dicts ({employee_id: {"working_dates": set[date], ...}})
+    or direct date collections ({employee_id: set[date] | list[date] | tuple[date, ...]}).
+    """
+    if not allocation_history:
+        return {}
+
+    dates_by_emp: dict[int, set[date]] = {}
+    for raw_emp_id, value in allocation_history.items():
+        if isinstance(raw_emp_id, bool) or not isinstance(raw_emp_id, int) or raw_emp_id <= 0:
+            raise ValueError(
+                "allocation_history keys must be positive integer employee IDs."
+            )
+
+        if isinstance(value, dict):
+            raw_dates = value.get("working_dates", set())
+        elif isinstance(value, (set, list, tuple)):
+            raw_dates = value
+        else:
+            raise ValueError(
+                "allocation_history values must be a dict containing 'working_dates' "
+                "or a collection of dates."
+            )
+
+        emp_dates = dates_by_emp.setdefault(raw_emp_id, set())
+        for item in raw_dates:
+            emp_dates.add(_parse_roster_date(item))
+    return dates_by_emp
+
+
 def _get_employee_workload_metrics(
     db: Session,
     parsed_date: date,
     target_roster_id: int | None,
+    allocation_history: dict[int, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """
-    Compute per-employee workload history up to parsed_date without modifying DB state.
+    Compute per-employee workload history strictly before parsed_date without modifying DB state.
 
     Roster version selection rule for workload history:
     - Target month (parsed_date.year, parsed_date.month): uses strictly target_roster_id
@@ -1601,8 +1642,8 @@ def _get_employee_workload_metrics(
       preferring Finalised > Published > latest Draft version.
     - Only entries with schedule_status = 'Working' strictly before parsed_date
       (re.roster_date < :roster_date) are counted, deduplicated per
-      (employee_id, roster_date), so future assignments in the month never
-      affect current-day fairness.
+      (employee_id, roster_date), and merged with optional in-memory preview
+      allocation_history (also filtered to < parsed_date and deduplicated by date).
     """
     prior_roster_rows = db.execute(
         text(
@@ -1632,28 +1673,27 @@ def _get_employee_workload_metrics(
     if target_roster_id is not None and target_roster_id not in history_roster_ids:
         history_roster_ids.append(target_roster_id)
 
-    if not history_roster_ids:
-        return {}
+    rows = []
+    if history_roster_ids:
+        query = text(
+            """
+            SELECT DISTINCT re.employee_id, re.roster_date, re.roster_id
+            FROM roster_entries re
+            INNER JOIN rosters r ON r.roster_id = re.roster_id
+            WHERE re.roster_id IN :roster_ids
+              AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
+              AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
+              AND re.roster_date < :roster_date
+            """
+        ).bindparams(bindparam("roster_ids", expanding=True))
 
-    query = text(
-        """
-        SELECT DISTINCT re.employee_id, re.roster_date, re.roster_id
-        FROM roster_entries re
-        INNER JOIN rosters r ON r.roster_id = re.roster_id
-        WHERE re.roster_id IN :roster_ids
-          AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
-          AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
-          AND re.roster_date < :roster_date
-        """
-    ).bindparams(bindparam("roster_ids", expanding=True))
-
-    rows = db.execute(
-        query,
-        {
-            "roster_ids": history_roster_ids,
-            "roster_date": parsed_date,
-        },
-    ).mappings().all()
+        rows = db.execute(
+            query,
+            {
+                "roster_ids": history_roster_ids,
+                "roster_date": parsed_date,
+            },
+        ).mappings().all()
 
     monthly_dates_by_emp: dict[int, set[date]] = {}
     prior_dates_by_emp: dict[int, set[date]] = {}
@@ -1672,6 +1712,21 @@ def _get_employee_workload_metrics(
 
         if entry_date < parsed_date:
             prior_dates_by_emp.setdefault(emp_id, set()).add(entry_date)
+
+    preview_dates_by_emp = _extract_history_working_dates(allocation_history)
+    for emp_id, preview_dates in preview_dates_by_emp.items():
+        for preview_date in preview_dates:
+            if preview_date >= parsed_date:
+                continue
+            prior_dates_by_emp.setdefault(emp_id, set()).add(preview_date)
+            if (
+                preview_date.year == parsed_date.year
+                and preview_date.month == parsed_date.month
+            ):
+                monthly_dates_by_emp.setdefault(emp_id, set()).add(preview_date)
+
+    if not monthly_dates_by_emp and not prior_dates_by_emp:
+        return {}
 
     metrics_by_emp: dict[int, dict[str, Any]] = {}
     all_emp_ids = set(monthly_dates_by_emp.keys()) | set(prior_dates_by_emp.keys())
@@ -1913,13 +1968,15 @@ def allocate_employees_for_date(
     db: Session,
     roster_date: date | datetime | str,
     roster_id: int | None = None,
+    allocation_history: dict[int, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Globally allocate eligible employees across all operational processes for a
     single roster_date without modifying database records.
 
     Combines Module 2 (required staffing), Module 1 (employee eligibility),
-    workload fairness ranking, and maximum-cardinality bipartite matching with
+    workload fairness ranking (combining database history and optional in-memory
+    preview allocation_history), and maximum-cardinality bipartite matching with
     augmenting paths.
     """
     if db is None:
@@ -1928,6 +1985,8 @@ def allocate_employees_for_date(
         not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0
     ):
         raise ValueError("roster_id must be a positive integer when provided.")
+    if allocation_history is not None and not isinstance(allocation_history, dict):
+        raise ValueError("allocation_history must be a dictionary keyed by employee_id.")
 
     parsed_date = _parse_roster_date(roster_date)
 
@@ -1953,6 +2012,7 @@ def allocate_employees_for_date(
             db,
             parsed_date,
             target_roster_id=resolved_roster_id,
+            allocation_history=allocation_history,
         )
         assigned_by_process = _select_employees_for_process(
             process_data_list,
@@ -1981,4 +2041,224 @@ def allocate_employees_for_date(
         )
         raise RuntimeError(
             "Failed to allocate employees for date from the database."
+        ) from exc
+
+
+# =============================================================================
+# Module 4: Monthly Roster Generation
+# =============================================================================
+
+
+def _ensure_roster_has_no_entries(db: Session, roster_id: int) -> None:
+    """
+    Ensure the target Draft roster has zero existing records in roster_entries
+    (across all schedule statuses) before monthly preview generation runs.
+    """
+    existing_entry_id = (
+        db.execute(
+            text(
+                """
+                SELECT entry_id
+                FROM roster_entries
+                WHERE roster_id = :roster_id
+                LIMIT 1
+                """
+            ),
+            {"roster_id": roster_id},
+        )
+        .scalars()
+        .first()
+    )
+    if existing_entry_id is not None:
+        raise RosterAlreadyPopulatedError(
+            f"Roster ID {roster_id} already contains existing roster entries. "
+            "Monthly roster generation is only allowed on an empty Draft roster."
+        )
+
+
+def _update_allocation_history(
+    allocation_history: dict[int, dict[str, Any]],
+    allocated_date: date,
+    day_allocation: dict[str, Any],
+) -> None:
+    """
+    Update in-memory preview allocation_history after a day's allocation succeeds.
+
+    Tracks deduplicated Working dates per employee along with monthly Working days,
+    consecutive Working days ending on last_working_date, and last_working_date.
+    """
+    assigned_emp_ids: set[int] = set()
+    for proc in day_allocation.get("allocations", []):
+        for emp in proc.get("assigned_employees", []):
+            assigned_emp_ids.add(int(emp["employee_id"]))
+
+    for emp_id in assigned_emp_ids:
+        record = allocation_history.get(emp_id)
+        if record is None:
+            record = {
+                "working_dates": set(),
+                "monthly_working_days": 0,
+                "consecutive_working_days": 0,
+                "last_working_date": None,
+            }
+            allocation_history[emp_id] = record
+
+        working_dates: set[date] = record["working_dates"]
+        if allocated_date in working_dates:
+            continue
+        working_dates.add(allocated_date)
+
+        last_date = max(working_dates)
+        streak = 0
+        cursor = last_date
+        while cursor in working_dates:
+            streak += 1
+            cursor -= timedelta(days=1)
+
+        record["monthly_working_days"] = sum(
+            1
+            for d in working_dates
+            if d.year == allocated_date.year and d.month == allocated_date.month
+        )
+        record["consecutive_working_days"] = streak
+        record["last_working_date"] = last_date
+
+
+def generate_monthly_roster(
+    db: Session,
+    month: int,
+    year: int,
+    roster_id: int | None = None,
+) -> dict[str, Any]:
+    """
+    Generate a complete read-only monthly roster preview by resolving the target
+    Draft roster, confirming it has no existing entries, and calling
+    allocate_employees_for_date() for every calendar day in the month while
+    maintaining in-memory cumulative allocation history for fairness.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(month, int) or isinstance(month, bool) or month < 1 or month > 12:
+        raise ValueError("month must be an integer between 1 and 12.")
+    if not isinstance(year, int) or isinstance(year, bool) or year < 2000 or year > 2100:
+        raise ValueError("year must be an integer between 2000 and 2100.")
+    if roster_id is not None and (
+        not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0
+    ):
+        raise ValueError("roster_id must be a positive integer when provided.")
+
+    _, total_days = calendar.monthrange(year, month)
+
+    try:
+        resolved_roster_id = _resolve_target_roster_id(
+            db, date(year, month, 1), roster_id, "allocation"
+        )
+        assert resolved_roster_id is not None
+
+        _ensure_roster_has_no_entries(db, resolved_roster_id)
+
+        daily_rosters: list[dict[str, Any]] = []
+        distinct_operational_process_ids: set[int] = set()
+        allocation_history: dict[int, dict[str, Any]] = {}
+        total_operational_days = 0
+        total_process_days = 0
+        total_required_staff = 0
+        total_assigned_staff = 0
+        total_shortage = 0
+
+        for day in range(1, total_days + 1):
+            current_date = date(year, month, day)
+            day_allocation = allocate_employees_for_date(
+                db,
+                current_date,
+                roster_id=resolved_roster_id,
+                allocation_history=allocation_history,
+            )
+
+            raw_allocations = day_allocation.get("allocations", [])
+            day_summary = day_allocation.get("summary", {})
+            is_operational_day = len(raw_allocations) > 0
+
+            processes: list[dict[str, Any]] = []
+            for proc in raw_allocations:
+                proc_id = int(proc["process_id"])
+                distinct_operational_process_ids.add(proc_id)
+                processes.append(
+                    {
+                        "process_id": proc_id,
+                        "process_name": proc.get("process_name"),
+                        "required_staff": int(proc["required_staff"]),
+                        "assigned_staff": int(proc["assigned_staff"]),
+                        "shortage": int(proc["shortage"]),
+                        "assigned_employees": list(proc.get("assigned_employees", [])),
+                    }
+                )
+
+            if is_operational_day:
+                total_operational_days += 1
+                total_process_days += len(processes)
+                day_required = int(day_summary.get("total_required_staff", 0))
+                day_assigned = int(day_summary.get("total_assigned_staff", 0))
+                day_shortage = int(day_summary.get("total_shortage", 0))
+            else:
+                day_required = 0
+                day_assigned = 0
+                day_shortage = 0
+
+            total_required_staff += day_required
+            total_assigned_staff += day_assigned
+            total_shortage += day_shortage
+
+            daily_rosters.append(
+                {
+                    "date": current_date.isoformat(),
+                    "is_operational_day": is_operational_day,
+                    "total_required_staff": day_required,
+                    "total_assigned_staff": day_assigned,
+                    "total_shortage": day_shortage,
+                    "processes": processes,
+                }
+            )
+
+            _update_allocation_history(
+                allocation_history,
+                current_date,
+                day_allocation,
+            )
+
+        return {
+            "roster_id": resolved_roster_id,
+            "month": month,
+            "year": year,
+            "total_days": total_days,
+            "total_operational_days": total_operational_days,
+            "total_processes": len(distinct_operational_process_ids),
+            "total_process_days": total_process_days,
+            "total_required_staff": total_required_staff,
+            "total_assigned_staff": total_assigned_staff,
+            "total_shortage": total_shortage,
+            "is_fully_staffed": total_shortage == 0,
+            "daily_rosters": daily_rosters,
+            "message": "Monthly roster preview generated successfully.",
+        }
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        RosterAlreadyPopulatedError,
+        ValueError,
+        RuntimeError,
+    ):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Database error generating monthly roster for month=%s year=%s roster_id=%s",
+            month,
+            year,
+            roster_id,
+        )
+        raise RuntimeError(
+            "Failed to generate monthly roster preview from the database."
         ) from exc

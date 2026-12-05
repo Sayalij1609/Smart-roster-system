@@ -8,9 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.services.roster_service import (
+    DraftRosterRequiredError,
     ProcessNotFoundError,
+    RosterAlreadyPopulatedError,
     RosterEntryNotFoundError,
     RosterNotFoundError,
+    generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
 )
@@ -59,6 +62,46 @@ class RequiredStaffResponse(BaseModel):
     day_rule_id: int | None
     process_operational: bool
     required_staff: int
+    message: str
+
+
+class MonthlyAssignedEmployeeOut(BaseModel):
+    employee_id: int
+    employee_name: str
+    assignment_id: int
+
+
+class MonthlyProcessAllocationOut(BaseModel):
+    process_id: int
+    process_name: str | None
+    required_staff: int
+    assigned_staff: int
+    shortage: int
+    assigned_employees: list[MonthlyAssignedEmployeeOut]
+
+
+class DailyRosterPreviewOut(BaseModel):
+    date: str
+    is_operational_day: bool
+    total_required_staff: int
+    total_assigned_staff: int
+    total_shortage: int
+    processes: list[MonthlyProcessAllocationOut]
+
+
+class MonthlyRosterPreviewResponse(BaseModel):
+    roster_id: int
+    month: int
+    year: int
+    total_days: int
+    total_operational_days: int
+    total_processes: int
+    total_process_days: int
+    total_required_staff: int
+    total_assigned_staff: int
+    total_shortage: int
+    is_fully_staffed: bool
+    daily_rosters: list[DailyRosterPreviewOut]
     message: str
 
 
@@ -140,4 +183,49 @@ def read_required_staff(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while calculating required staff.",
+        ) from exc
+
+
+@router.get(
+    "/monthly-preview",
+    response_model=MonthlyRosterPreviewResponse,
+    summary="Generate a read-only monthly roster preview",
+)
+def read_monthly_preview(
+    month: int = Query(..., ge=1, le=12, description="Target month (1-12)"),
+    year: int = Query(
+        ...,
+        ge=2000,
+        le=2100,
+        description="Target calendar year (2000-2100)",
+    ),
+    roster_id: int | None = Query(
+        default=None,
+        gt=0,
+        description="Optional target Draft roster ID",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint for Module 4 (Monthly Roster Generation).
+    Generates a read-only monthly roster preview for an empty Draft roster.
+    """
+    try:
+        return generate_monthly_roster(
+            db=db,
+            month=month,
+            year=year,
+            roster_id=roster_id,
+        )
+    except (ProcessNotFoundError, RosterNotFoundError, RosterEntryNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RosterAlreadyPopulatedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in /api/roster/monthly-preview")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while generating monthly roster preview.",
         ) from exc

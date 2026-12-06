@@ -32,13 +32,22 @@ const GENERATE_FALLBACKS = {
   500: 'Server error while generating and saving roster entries.',
 };
 
-function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
+function MonthlyPreviewModal({ roster, initialStrategy = null, onClose, onGenerated }) {
   const [state, setState] = useState({
     loadedId: null,
     preview: null,
     error: null,
   });
   const [onlyOperationalDays, setOnlyOperationalDays] = useState(true);
+  const [weeklyOffMode, setWeeklyOffMode] = useState(
+    () => initialStrategy?.weeklyOffMode || 'strict_rules'
+  );
+  const [weeklyOffsPerWeek, setWeeklyOffsPerWeek] = useState(
+    () => initialStrategy?.weeklyOffsPerWeek ?? 1
+  );
+  const [usePreferences, setUsePreferences] = useState(
+    () => initialStrategy?.usePreferences ?? true
+  );
   const [shiftStart, setShiftStart] = useState('');
   const [shiftEnd, setShiftEnd] = useState('');
   const [changedBy, setChangedBy] = useState('');
@@ -54,8 +63,12 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
     };
   }, []);
 
+  const activePreviewKey = roster?.roster_id
+    ? `${roster.roster_id}:${weeklyOffMode}:${weeklyOffsPerWeek}:${usePreferences}`
+    : null;
+
   useEffect(() => {
-    if (!roster?.roster_id) {
+    if (!roster?.roster_id || !activePreviewKey) {
       return undefined;
     }
 
@@ -64,13 +77,16 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
 
     getMonthlyPreview(roster.month, roster.year, roster.roster_id, {
       signal: controller.signal,
+      weekly_off_mode: weeklyOffMode,
+      weekly_offs_per_week: weeklyOffsPerWeek,
+      use_preferences: usePreferences,
     })
       .then((data) => {
         if (ignore) {
           return;
         }
         setState({
-          loadedId: roster.roster_id,
+          loadedId: activePreviewKey,
           preview: data,
           error: null,
         });
@@ -86,7 +102,7 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
           return;
         }
         setState({
-          loadedId: roster.roster_id,
+          loadedId: activePreviewKey,
           preview: null,
           error: parsed,
         });
@@ -96,9 +112,17 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
       ignore = true;
       controller.abort();
     };
-  }, [roster?.month, roster?.roster_id, roster?.year]);
+  }, [
+    roster?.month,
+    roster?.roster_id,
+    roster?.year,
+    activePreviewKey,
+    weeklyOffMode,
+    weeklyOffsPerWeek,
+    usePreferences,
+  ]);
 
-  const loading = Boolean(roster?.roster_id) && state.loadedId !== roster.roster_id;
+  const loading = Boolean(activePreviewKey) && state.loadedId !== activePreviewKey;
   const preview = !loading ? state.preview : null;
   const error = !loading ? state.error : null;
 
@@ -139,6 +163,9 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
           shift_start: shiftStart || null,
           shift_end: shiftEnd || null,
           changed_by: changedBy.trim() || null,
+          weekly_off_mode: weeklyOffMode,
+          weekly_offs_per_week: weeklyOffsPerWeek,
+          use_preferences: usePreferences,
         },
         { signal: controller.signal }
       );
@@ -226,67 +253,122 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
         ) : null}
 
         {!loading && !error && preview ? (
-          <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-3">
-            <div>
-              <label
-                htmlFor="gen-shift-start"
-                className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
-              >
-                Shift Start (Optional)
-              </label>
-              <input
-                id="gen-shift-start"
-                type="time"
-                value={shiftStart}
-                onChange={(e) => {
-                  setSaveError(null);
-                  setShiftStart(e.target.value);
-                }}
-                disabled={saving}
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 tabular-nums outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
-              />
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label
+                  htmlFor="gen-weekly-off-mode"
+                  className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
+                >
+                  Weekly Off Strategy
+                </label>
+                <select
+                  id="gen-weekly-off-mode"
+                  value={weeklyOffMode}
+                  onChange={(e) => setWeeklyOffMode(e.target.value)}
+                  disabled={saving}
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+                >
+                  <option value="strict_rules">Strict Availability Rules</option>
+                  <option value="fair_rotating">Fair Rotating Weekly &amp; Weekend Offs</option>
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="gen-offs-per-week"
+                  className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
+                >
+                  Rotating Offs / Week
+                </label>
+                <select
+                  id="gen-offs-per-week"
+                  value={String(weeklyOffsPerWeek)}
+                  onChange={(e) => setWeeklyOffsPerWeek(Number(e.target.value))}
+                  disabled={saving || weeklyOffMode !== 'fair_rotating'}
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-800 outline-none focus:border-blue-600 disabled:bg-slate-100 disabled:text-slate-400"
+                >
+                  <option value="1">1 Rotating Rest Day / Week</option>
+                  <option value="2">2 Rotating Rest Days / Week</option>
+                </select>
+              </div>
+
+              <div className="flex items-end pb-1">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={usePreferences}
+                    onChange={(e) => setUsePreferences(e.target.checked)}
+                    disabled={saving}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Weight Employee Preferences</span>
+                </label>
+              </div>
             </div>
 
-            <div>
-              <label
-                htmlFor="gen-shift-end"
-                className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
-              >
-                Shift End (Optional)
-              </label>
-              <input
-                id="gen-shift-end"
-                type="time"
-                value={shiftEnd}
-                onChange={(e) => {
-                  setSaveError(null);
-                  setShiftEnd(e.target.value);
-                }}
-                disabled={saving}
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 tabular-nums outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
-              />
-            </div>
+            <div className="grid grid-cols-1 gap-3 border-t border-slate-200/80 pt-3 sm:grid-cols-3">
+              <div>
+                <label
+                  htmlFor="gen-shift-start"
+                  className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
+                >
+                  Shift Start (Optional)
+                </label>
+                <input
+                  id="gen-shift-start"
+                  type="time"
+                  value={shiftStart}
+                  onChange={(e) => {
+                    setSaveError(null);
+                    setShiftStart(e.target.value);
+                  }}
+                  disabled={saving}
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 tabular-nums outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
+                />
+              </div>
 
-            <div>
-              <label
-                htmlFor="gen-changed-by"
-                className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
-              >
-                Generated By (Optional)
-              </label>
-              <input
-                id="gen-changed-by"
-                type="text"
-                maxLength={100}
-                placeholder="e.g. ops_manager"
-                value={changedBy}
-                onChange={(e) => {
-                  setSaveError(null);
-                  setChangedBy(e.target.value);
-                }}
-                disabled={saving}
-                className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
-              />
+              <div>
+                <label
+                  htmlFor="gen-shift-end"
+                  className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
+                >
+                  Shift End (Optional)
+                </label>
+                <input
+                  id="gen-shift-end"
+                  type="time"
+                  value={shiftEnd}
+                  onChange={(e) => {
+                    setSaveError(null);
+                    setShiftEnd(e.target.value);
+                  }}
+                  disabled={saving}
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 tabular-nums outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="gen-changed-by"
+                  className="mb-1 block text-[11px] font-semibold tracking-wide text-slate-600 uppercase"
+                >
+                  Generated By (Optional)
+                </label>
+                <input
+                  id="gen-changed-by"
+                  type="text"
+                  maxLength={100}
+                  placeholder="e.g. ops_manager"
+                  value={changedBy}
+                  onChange={(e) => {
+                    setSaveError(null);
+                    setChangedBy(e.target.value);
+                  }}
+                  disabled={saving}
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100"
+                />
+              </div>
             </div>
           </div>
         ) : null}
@@ -353,7 +435,7 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-700">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-700">
                 <CheckCircle2
                   className={`h-4 w-4 ${
                     preview.is_fully_staffed ? 'text-emerald-600' : 'text-amber-600'
@@ -364,6 +446,16 @@ function MonthlyPreviewModal({ roster, onClose, onGenerated }) {
                     ? 'All operational processes meet required minimum staffing in preview.'
                     : 'Preview highlights staffing shortages where eligible staff were insufficient.'}
                 </span>
+                {preview.weekly_off_equity ? (
+                  <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 tabular-nums">
+                    Shift Spread: {preview.weekly_off_equity.min_working_days}–{preview.weekly_off_equity.max_working_days}d · Rotating Rests: {preview.weekly_off_equity.total_rotating_rest_days}
+                  </span>
+                ) : null}
+                {preview.preference_fit_pct !== null && preview.preference_fit_pct !== undefined ? (
+                  <span className="rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-700 tabular-nums">
+                    Preference Fit: {preview.preference_fit_pct}%
+                  </span>
+                ) : null}
               </div>
 
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">

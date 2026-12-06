@@ -85,18 +85,24 @@ export function useMasterEntityActions({
         let savedRecord;
         if (formModal.mode === 'create') {
           savedRecord = await createFn(payload, { signal: controller.signal });
+          const regenSuffix = savedRecord?.auto_regeneration?.triggered
+            ? ` • ${savedRecord.auto_regeneration.message}`
+            : '';
           setFeedback({
             type: 'success',
-            message: `${entityLabel} "${getRecordTitle(savedRecord)}" created successfully.`,
+            message: `${entityLabel} "${getRecordTitle(savedRecord)}" created successfully.${regenSuffix}`,
           });
         } else {
           const targetId = formModal.record?.[idField];
           savedRecord = await updateFn(targetId, payload, {
             signal: controller.signal,
           });
+          const regenSuffix = savedRecord?.auto_regeneration?.triggered
+            ? ` • ${savedRecord.auto_regeneration.message}`
+            : '';
           setFeedback({
             type: 'success',
-            message: `${entityLabel} "${getRecordTitle(savedRecord)}" updated successfully.`,
+            message: `${entityLabel} "${getRecordTitle(savedRecord)}" updated successfully.${regenSuffix}`,
           });
         }
 

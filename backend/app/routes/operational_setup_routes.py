@@ -111,6 +111,7 @@ class AvailabilityWeeklySetupResponse(BaseModel):
     employee_name: str
     created_count: int
     items: list[AvailabilityOut]
+    auto_regeneration: dict[str, Any] | None = None
     message: str
 
 
@@ -134,6 +135,7 @@ class AvailabilityUpdateRequest(BaseModel):
 
 
 class AvailabilityMutationResponse(AvailabilityOut):
+    auto_regeneration: dict[str, Any] | None = None
     message: str
 
 
@@ -201,6 +203,7 @@ class LeaveUpdateRequest(BaseModel):
 
 
 class LeaveMutationResponse(LeaveOut):
+    auto_regeneration: dict[str, Any] | None = None
     message: str
 
 
@@ -259,6 +262,7 @@ class CompOffUpdateRequest(BaseModel):
 
 
 class CompOffMutationResponse(CompOffOut):
+    auto_regeneration: dict[str, Any] | None = None
     message: str
 
 
@@ -596,10 +600,13 @@ def get_availability_detail_endpoint(
 )
 def create_availability_endpoint(
     payload: AvailabilityCreateRequest,
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return create_employee_availability(db, **payload.model_dump())
+        return create_employee_availability(
+            db, **payload.model_dump(), auto_regenerate=auto_regenerate
+        )
     except Exception as exc:
         raise _handle_master_exception(exc, "creating employee availability") from exc
 
@@ -611,10 +618,13 @@ def create_availability_endpoint(
 )
 def setup_weekly_availability_endpoint(
     payload: AvailabilityWeeklySetupRequest,
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return setup_employee_weekly_availability(db, **payload.model_dump())
+        return setup_employee_weekly_availability(
+            db, **payload.model_dump(), auto_regenerate=auto_regenerate
+        )
     except Exception as exc:
         raise _handle_master_exception(exc, "setting up weekly employee availability") from exc
 
@@ -623,11 +633,14 @@ def setup_weekly_availability_endpoint(
 def update_availability_endpoint(
     payload: AvailabilityUpdateRequest,
     availability_id: int = Path(..., gt=0),
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         updates = payload.model_dump(exclude_unset=True)
-        return update_employee_availability(db, availability_id, **updates)
+        return update_employee_availability(
+            db, availability_id, auto_regenerate=auto_regenerate, **updates
+        )
     except Exception as exc:
         raise _handle_master_exception(exc, "updating employee availability") from exc
 
@@ -690,10 +703,11 @@ def get_leave_detail_endpoint(
 )
 def create_leave_endpoint(
     payload: LeaveCreateRequest,
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return create_leave(db, **payload.model_dump())
+        return create_leave(db, **payload.model_dump(), auto_regenerate=auto_regenerate)
     except Exception as exc:
         raise _handle_master_exception(exc, "creating leave request") from exc
 
@@ -702,11 +716,12 @@ def create_leave_endpoint(
 def update_leave_endpoint(
     payload: LeaveUpdateRequest,
     leave_id: int = Path(..., gt=0),
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         updates = payload.model_dump(exclude_unset=True)
-        return update_leave(db, leave_id, **updates)
+        return update_leave(db, leave_id, auto_regenerate=auto_regenerate, **updates)
     except Exception as exc:
         raise _handle_master_exception(exc, "updating leave request") from exc
 
@@ -767,10 +782,11 @@ def get_comp_off_detail_endpoint(
 )
 def create_comp_off_endpoint(
     payload: CompOffCreateRequest,
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        return create_comp_off(db, **payload.model_dump())
+        return create_comp_off(db, **payload.model_dump(), auto_regenerate=auto_regenerate)
     except Exception as exc:
         raise _handle_master_exception(exc, "creating comp-off") from exc
 
@@ -779,11 +795,12 @@ def create_comp_off_endpoint(
 def update_comp_off_endpoint(
     payload: CompOffUpdateRequest,
     comp_off_id: int = Path(..., gt=0),
+    auto_regenerate: bool = Query(default=True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         updates = payload.model_dump(exclude_unset=True)
-        return update_comp_off(db, comp_off_id, **updates)
+        return update_comp_off(db, comp_off_id, auto_regenerate=auto_regenerate, **updates)
     except Exception as exc:
         raise _handle_master_exception(exc, "updating comp-off") from exc
 

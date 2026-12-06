@@ -379,3 +379,31 @@ export const deleteProcessRule = processRulesClient.remove;
 export function parseOperationalError(error, fallbackMessages = {}) {
   return parseMasterApiError(error, fallbackMessages);
 }
+
+export async function listEmployeePreferences(params = {}, options = {}) {
+  const clean = Object.fromEntries(
+    Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+  );
+  const response = await api.get('/api/preferences', {
+    params: clean,
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function upsertEmployeePreference(employeeId, payload = {}, options = {}) {
+  const response = await api.put(
+    `/api/employees/${Number(employeeId)}/preferences`,
+    payload,
+    { signal: options.signal }
+  );
+  return response.data;
+}
+
+export async function deleteEmployeePreference(employeeId, options = {}) {
+  const response = await api.delete(
+    `/api/employees/${Number(employeeId)}/preferences`,
+    { signal: options.signal }
+  );
+  return response.data;
+}

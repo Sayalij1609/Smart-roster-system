@@ -1,9 +1,10 @@
 import { useSearchParams } from 'react-router-dom';
-import { Award, CalendarClock, CalendarOff, Users } from 'lucide-react';
+import { Award, CalendarClock, CalendarOff, HeartHandshake, Users } from 'lucide-react';
 import EmployeesManagerPanel from '../components/master/EmployeesManagerPanel';
 import AvailabilityTab from '../components/operational/AvailabilityTab';
 import CompOffsTab from '../components/operational/CompOffsTab';
 import LeavesTab from '../components/operational/LeavesTab';
+import PreferencesTab from '../components/operational/PreferencesTab';
 
 const EMPLOYEE_TABS = [
   {
@@ -15,6 +16,11 @@ const EMPLOYEE_TABS = [
     id: 'availability',
     label: 'Availability & Weekly Offs',
     icon: CalendarClock,
+  },
+  {
+    id: 'preferences',
+    label: 'Preferences',
+    icon: HeartHandshake,
   },
   {
     id: 'leaves',
@@ -95,6 +101,7 @@ function EmployeesPage({ initialTab = null }) {
       <div role="tabpanel">
         {resolvedTab === 'directory' ? <EmployeesManagerPanel /> : null}
         {resolvedTab === 'availability' ? <AvailabilityTab /> : null}
+        {resolvedTab === 'preferences' ? <PreferencesTab /> : null}
         {resolvedTab === 'leaves' ? <LeavesTab /> : null}
         {resolvedTab === 'comp-offs' ? <CompOffsTab /> : null}
       </div>

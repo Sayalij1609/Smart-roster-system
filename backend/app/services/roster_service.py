@@ -11,17 +11,27 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.utils.export_utils import (
+    export_rows_to_csv_bytes,
+    export_rows_to_tsv_text,
+    export_sheets_to_xlsx_bytes,
+)
+
 logger = logging.getLogger(__name__)
 
 VALID_CHECK_MODES = {"allocation", "validation"}
 VALID_ROSTER_STATUS_MAP = {
     "draft": "Draft",
+    "pending pod approval": "Pending Pod Approval",
+    "pending ops approval": "Pending Ops Approval",
+    "approved": "Approved",
     "published": "Published",
     "finalised": "Finalised",
     "archived": "Archived",
 }
 _VALID_ROSTER_STATUS_TRANSITIONS: dict[tuple[str, str], tuple[str, str]] = {
     ("draft", "published"): ("Draft", "Published"),
+    ("approved", "published"): ("Approved", "Published"),
     ("published", "finalised"): ("Published", "Finalised"),
 }
 VALID_SCHEDULE_STATUS_MAP = {
@@ -176,7 +186,14 @@ def _resolve_target_roster_id(
                     f"Roster ID {roster_id} has status '{raw_status}'. "
                     "Allocation is only allowed on Draft rosters; create a Draft roster first."
                 )
-        elif roster_status not in {"draft", "published", "finalised"}:
+        elif roster_status not in {
+            "draft",
+            "pending pod approval",
+            "pending ops approval",
+            "approved",
+            "published",
+            "finalised",
+        }:
             raise ValueError(
                 f"Roster ID {roster_id} has unsupported status '{raw_status}' for validation."
             )
@@ -222,12 +239,18 @@ def _resolve_target_roster_id(
                 FROM rosters
                 WHERE month = :month
                   AND year = :year
-                  AND LOWER(TRIM(COALESCE(status, 'Draft'))) IN ('finalised', 'published', 'draft')
+                  AND LOWER(TRIM(COALESCE(status, 'Draft'))) IN (
+                      'finalised', 'published', 'approved',
+                      'pending ops approval', 'pending pod approval', 'draft'
+                  )
                 ORDER BY
                     CASE LOWER(TRIM(COALESCE(status, 'Draft')))
                         WHEN 'finalised' THEN 1
                         WHEN 'published' THEN 2
-                        ELSE 3
+                        WHEN 'approved' THEN 3
+                        WHEN 'pending ops approval' THEN 4
+                        WHEN 'pending pod approval' THEN 5
+                        ELSE 6
                     END ASC,
                     version DESC,
                     roster_id DESC
@@ -747,6 +770,8 @@ def get_eligible_employees(
     check_mode: str = "allocation",
     exclude_entry_id: int | None = None,
     preferred_assignment_id: int | None = None,
+    *,
+    _ignore_existing_working_entries: bool = False,
 ) -> dict[str, Any]:
     """
     Determine which employees are eligible to work on a given process and date.
@@ -843,11 +868,15 @@ def get_eligible_employees(
         assignments_by_emp = _get_assignments_by_employee(
             db, process_id=process["process_id"], brand_id=process["brand_id"]
         )
-        working_entries_by_emp = _get_working_roster_entries_by_employee(
-            db,
-            roster_date=parsed_date,
-            target_roster_id=resolved_roster_id,
-            exclude_entry_id=exclude_entry_id,
+        working_entries_by_emp = (
+            {}
+            if _ignore_existing_working_entries
+            else _get_working_roster_entries_by_employee(
+                db,
+                roster_date=parsed_date,
+                target_roster_id=resolved_roster_id,
+                exclude_entry_id=exclude_entry_id,
+            )
         )
 
         # Fetch availability, leave, and comp-off lookups only when the process is operational.
@@ -1594,10 +1623,12 @@ def _get_process_allocation_data(
     operational_processes: list[dict[str, Any]],
     parsed_date: date,
     resolved_roster_id: int,
+    *,
+    ignore_existing_working: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Gather Module 1 eligibility data for each operational process on parsed_date
-    against the already-resolved Draft roster_id.
+    against the already-resolved roster_id.
     """
     process_data_list: list[dict[str, Any]] = []
 
@@ -1607,7 +1638,8 @@ def _get_process_allocation_data(
             process_id=proc["process_id"],
             roster_date=parsed_date,
             roster_id=resolved_roster_id,
-            check_mode="allocation",
+            check_mode="validation" if ignore_existing_working else "allocation",
+            _ignore_existing_working_entries=ignore_existing_working,
         )
 
         eligible_employees = eligibility["eligible_employees"]
@@ -2170,17 +2202,247 @@ def _update_allocation_history(
         record["last_working_date"] = last_date
 
 
+def _fetch_employee_preferences_map(db: Session) -> dict[int, dict[str, Any]]:
+    """Load optional soft scheduling preferences keyed by employee_id."""
+    try:
+        rows = (
+            db.execute(
+                text(
+                    """
+                    SELECT
+                        employee_id,
+                        preferred_process_id,
+                        preferred_off_days,
+                        avoid_days,
+                        max_consecutive_days
+                    FROM employee_preferences
+                    """
+                )
+            )
+            .mappings()
+            .all()
+        )
+    except SQLAlchemyError:
+        return {}
+
+    def _to_int_set(raw: Any) -> set[int]:
+        if raw is None:
+            return set()
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return set()
+        if not isinstance(raw, list):
+            return set()
+        return {int(v) for v in raw if isinstance(v, (int, str)) and str(v).isdigit()}
+
+    prefs: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        eid = int(row["employee_id"])
+        prefs[eid] = {
+            "preferred_process_id": (
+                int(row["preferred_process_id"])
+                if row["preferred_process_id"] is not None
+                else None
+            ),
+            "preferred_off_days": _to_int_set(row.get("preferred_off_days")),
+            "avoid_days": _to_int_set(row.get("avoid_days")),
+            "max_consecutive_days": int(row.get("max_consecutive_days") or 5),
+        }
+    return prefs
+
+
+def _allocate_day_with_policies(
+    db: Session,
+    *,
+    current_date: date,
+    resolved_roster_id: int,
+    allocation_history: dict[int, dict[str, Any]],
+    weekly_off_mode: str,
+    weekly_offs_per_week: int,
+    use_preferences: bool,
+    prefs_map: dict[int, dict[str, Any]],
+    weekend_worked_counts: dict[int, int],
+    iso_week_worked_counts: dict[tuple[int, tuple[int, int]], int],
+) -> tuple[dict[str, Any], list[int], int, int]:
+    """
+    Execute one calendar day of allocation supporting optional fair_rotating weekly offs
+    and soft employee preference ranking while respecting all hard eligibility constraints.
+    Returns (day_allocation_dict, rotating_rest_employee_ids, pref_hits, pref_checks).
+    """
+    operational_processes = _get_operational_processes_for_date(db, current_date)
+    if not operational_processes:
+        return _build_allocation_response(current_date, resolved_roster_id, [], {}), [], 0, 0
+
+    process_data_list = _get_process_allocation_data(
+        db,
+        operational_processes,
+        current_date,
+        resolved_roster_id=resolved_roster_id,
+    )
+    workload_metrics = _get_employee_workload_metrics(
+        db,
+        current_date,
+        target_roster_id=resolved_roster_id,
+        allocation_history=allocation_history,
+    )
+
+    pg_dow = _to_postgres_weekday(current_date)
+    iso_year, iso_week, _ = current_date.isocalendar()
+    is_weekend = pg_dow in (0, 6)
+    resting_emp_ids: list[int] = []
+
+    if weekly_off_mode == "fair_rotating":
+        all_candidates: set[int] = set()
+        for proc in process_data_list:
+            for emp in proc["eligible_employees"]:
+                all_candidates.add(int(emp["employee_id"]))
+
+        if all_candidates:
+            min_weekend_worked = min(weekend_worked_counts.get(eid, 0) for eid in all_candidates)
+            max_shifts_per_week = max(1, 7 - weekly_offs_per_week)
+
+            def _rest_need_sort_key(eid: int) -> tuple:
+                streak = int((workload_metrics.get(eid) or {}).get("consecutive_working_days", 0))
+                week_worked = iso_week_worked_counts.get((eid, (iso_year, iso_week)), 0)
+                pref = prefs_map.get(eid) if use_preferences else None
+                wants_rest_today = bool(
+                    pref is not None
+                    and (pg_dow in pref["preferred_off_days"] or pg_dow in pref["avoid_days"])
+                )
+                return (
+                    -(1 if streak >= max_shifts_per_week else 0),
+                    -(1 if week_worked >= max_shifts_per_week else 0),
+                    -(1 if (is_weekend and weekend_worked_counts.get(eid, 0) > min_weekend_worked) else 0),
+                    -(1 if wants_rest_today else 0),
+                    -(1 if ((eid + iso_week) % 7 == pg_dow) else 0),
+                    -week_worked,
+                    eid,
+                )
+
+            ordered_for_rest = sorted(all_candidates, key=_rest_need_sort_key)
+            resting_set: set[int] = set()
+            for eid in ordered_for_rest:
+                streak = int((workload_metrics.get(eid) or {}).get("consecutive_working_days", 0))
+                week_worked = iso_week_worked_counts.get((eid, (iso_year, iso_week)), 0)
+                pref = prefs_map.get(eid) if use_preferences else None
+                wants_rest_today = bool(
+                    pref is not None
+                    and (pg_dow in pref["preferred_off_days"] or pg_dow in pref["avoid_days"])
+                )
+                needs_rest = (
+                    streak >= max_shifts_per_week
+                    or week_worked >= max_shifts_per_week
+                    or (is_weekend and weekend_worked_counts.get(eid, 0) > min_weekend_worked)
+                    or wants_rest_today
+                    or ((eid + iso_week) % 7 == pg_dow)
+                )
+                if not needs_rest:
+                    continue
+
+                # Ensure letting eid rest does not starve required headcount on any process
+                safe_to_rest = True
+                for proc in process_data_list:
+                    proc_emp_ids = {int(e["employee_id"]) for e in proc["eligible_employees"]}
+                    if eid not in proc_emp_ids:
+                        continue
+                    remaining = [x for x in proc_emp_ids if x not in resting_set and x != eid]
+                    if len(remaining) < int(proc["required_staff"]):
+                        safe_to_rest = False
+                        break
+                if safe_to_rest:
+                    resting_set.add(eid)
+                    resting_emp_ids.append(eid)
+
+            if resting_set:
+                process_data_list = [
+                    {
+                        **proc,
+                        "eligible_employees": [
+                            emp
+                            for emp in proc["eligible_employees"]
+                            if int(emp["employee_id"]) not in resting_set
+                        ],
+                    }
+                    for proc in process_data_list
+                ]
+
+    effective_metrics = dict(workload_metrics)
+    if use_preferences and prefs_map:
+        for proc in process_data_list:
+            pid = int(proc["process_id"])
+            for emp in proc["eligible_employees"]:
+                eid = int(emp["employee_id"])
+                pref = prefs_map.get(eid)
+                if pref is None:
+                    continue
+                base_m = effective_metrics.get(
+                    eid,
+                    {
+                        "monthly_working_days": 0,
+                        "consecutive_working_days": 0,
+                        "last_working_date": None,
+                    },
+                )
+                penalty = 0
+                if pg_dow in pref["avoid_days"] or pg_dow in pref["preferred_off_days"]:
+                    penalty += 3
+                if int(base_m["consecutive_working_days"]) >= int(pref["max_consecutive_days"]):
+                    penalty += 2
+                if pref["preferred_process_id"] is not None and pref["preferred_process_id"] != pid:
+                    penalty += 1
+                effective_metrics[eid] = {
+                    **base_m,
+                    "monthly_working_days": int(base_m["monthly_working_days"]) + penalty,
+                }
+
+    assigned_by_process = _select_employees_for_process(
+        process_data_list,
+        effective_metrics,
+    )
+    response = _build_allocation_response(
+        current_date,
+        resolved_roster_id,
+        process_data_list,
+        assigned_by_process,
+    )
+
+    pref_hits = 0
+    pref_checks = 0
+    for proc_alloc in response.get("allocations", []):
+        pid = int(proc_alloc["process_id"])
+        for emp in proc_alloc.get("assigned_employees", []):
+            eid = int(emp["employee_id"])
+            iso_week_worked_counts[(eid, (iso_year, iso_week))] = (
+                iso_week_worked_counts.get((eid, (iso_year, iso_week)), 0) + 1
+            )
+            if is_weekend:
+                weekend_worked_counts[eid] = weekend_worked_counts.get(eid, 0) + 1
+            if use_preferences and eid in prefs_map:
+                pref_checks += 1
+                p = prefs_map[eid]
+                if p["preferred_process_id"] in (None, pid) and pg_dow not in p["avoid_days"]:
+                    pref_hits += 1
+
+    return response, resting_emp_ids, pref_hits, pref_checks
+
+
 def generate_monthly_roster(
     db: Session,
     month: int,
     year: int,
     roster_id: int | None = None,
+    *,
+    weekly_off_mode: str = "strict_rules",
+    weekly_offs_per_week: int = 1,
+    use_preferences: bool = False,
 ) -> dict[str, Any]:
     """
     Generate a complete read-only monthly roster preview by resolving the target
-    Draft roster, confirming it has no existing entries, and calling
-    allocate_employees_for_date() for every calendar day in the month while
-    maintaining in-memory cumulative allocation history for fairness.
+    Draft roster, confirming it has no existing entries, and allocating every
+    calendar day in the month while maintaining fairness, optional rotating
+    weekly offs, and optional soft preference weights.
     """
     if db is None:
         raise ValueError("Database session must not be None.")
@@ -2193,6 +2455,16 @@ def generate_monthly_roster(
     ):
         raise ValueError("roster_id must be a positive integer when provided.")
 
+    normalized_wo_mode = str(weekly_off_mode or "strict_rules").strip().lower()
+    if normalized_wo_mode not in {"strict_rules", "fair_rotating"}:
+        raise ValueError("weekly_off_mode must be 'strict_rules' or 'fair_rotating'.")
+    if (
+        not isinstance(weekly_offs_per_week, int)
+        or isinstance(weekly_offs_per_week, bool)
+        or weekly_offs_per_week not in {1, 2}
+    ):
+        raise ValueError("weekly_offs_per_week must be 1 or 2.")
+
     _, total_days = calendar.monthrange(year, month)
 
     try:
@@ -2202,6 +2474,13 @@ def generate_monthly_roster(
         assert resolved_roster_id is not None
 
         _ensure_roster_has_no_entries(db, resolved_roster_id)
+
+        prefs_map = _fetch_employee_preferences_map(db) if use_preferences else {}
+        weekend_worked_counts: dict[int, int] = {}
+        iso_week_worked_counts: dict[tuple[int, tuple[int, int]], int] = {}
+        total_rotating_rest_days = 0
+        total_pref_hits = 0
+        total_pref_checks = 0
 
         daily_rosters: list[dict[str, Any]] = []
         distinct_operational_process_ids: set[int] = set()
@@ -2214,12 +2493,31 @@ def generate_monthly_roster(
 
         for day in range(1, total_days + 1):
             current_date = date(year, month, day)
-            day_allocation = allocate_employees_for_date(
-                db,
-                current_date,
-                roster_id=resolved_roster_id,
-                allocation_history=allocation_history,
-            )
+            if normalized_wo_mode == "strict_rules" and not use_preferences:
+                day_allocation = allocate_employees_for_date(
+                    db,
+                    current_date,
+                    roster_id=resolved_roster_id,
+                    allocation_history=allocation_history,
+                )
+                resting_ids = []
+                d_hits, d_checks = 0, 0
+            else:
+                day_allocation, resting_ids, d_hits, d_checks = _allocate_day_with_policies(
+                    db,
+                    current_date=current_date,
+                    resolved_roster_id=resolved_roster_id,
+                    allocation_history=allocation_history,
+                    weekly_off_mode=normalized_wo_mode,
+                    weekly_offs_per_week=weekly_offs_per_week,
+                    use_preferences=bool(use_preferences),
+                    prefs_map=prefs_map,
+                    weekend_worked_counts=weekend_worked_counts,
+                    iso_week_worked_counts=iso_week_worked_counts,
+                )
+            total_rotating_rest_days += len(resting_ids)
+            total_pref_hits += d_hits
+            total_pref_checks += d_checks
 
             raw_allocations = day_allocation.get("allocations", [])
             day_summary = day_allocation.get("summary", {})
@@ -2262,6 +2560,7 @@ def generate_monthly_roster(
                     "total_required_staff": day_required,
                     "total_assigned_staff": day_assigned,
                     "total_shortage": day_shortage,
+                    "rotating_rest_employee_ids": resting_ids,
                     "processes": processes,
                 }
             )
@@ -2271,6 +2570,26 @@ def generate_monthly_roster(
                 current_date,
                 day_allocation,
             )
+
+        emp_shift_totals = [
+            sum(
+                1
+                for dt in rec.get("working_dates", set())
+                if dt.year == year and dt.month == month
+            )
+            for rec in allocation_history.values()
+        ]
+        min_shifts = min(emp_shift_totals) if emp_shift_totals else 0
+        max_shifts = max(emp_shift_totals) if emp_shift_totals else 0
+        weekend_vals = list(weekend_worked_counts.values())
+        weekend_spread = (
+            (max(weekend_vals) - min(weekend_vals)) if weekend_vals else 0
+        )
+        pref_fit_pct = (
+            round((total_pref_hits / total_pref_checks) * 100.0, 1)
+            if total_pref_checks > 0
+            else (100.0 if use_preferences else None)
+        )
 
         return {
             "roster_id": resolved_roster_id,
@@ -2284,6 +2603,18 @@ def generate_monthly_roster(
             "total_assigned_staff": total_assigned_staff,
             "total_shortage": total_shortage,
             "is_fully_staffed": total_shortage == 0,
+            "weekly_off_mode": normalized_wo_mode,
+            "use_preferences": bool(use_preferences),
+            "preference_fit_pct": pref_fit_pct,
+            "weekly_off_equity": {
+                "weekly_off_mode": normalized_wo_mode,
+                "weekly_offs_per_week": weekly_offs_per_week,
+                "total_rotating_rest_days": total_rotating_rest_days,
+                "min_working_days": min_shifts,
+                "max_working_days": max_shifts,
+                "workload_spread": max_shifts - min_shifts,
+                "weekend_shift_spread": weekend_spread,
+            },
             "daily_rosters": daily_rosters,
             "message": "Monthly roster preview generated successfully.",
         }
@@ -2317,6 +2648,9 @@ def commit_generated_monthly_roster(
     shift_start: time | str | None = None,
     shift_end: time | str | None = None,
     changed_by: str | None = None,
+    weekly_off_mode: str = "strict_rules",
+    weekly_offs_per_week: int = 1,
+    use_preferences: bool = False,
 ) -> dict[str, Any]:
     """
     Generate the complete monthly roster allocation for an empty Draft roster
@@ -2383,6 +2717,9 @@ def commit_generated_monthly_roster(
                 month=roster_month,
                 year=roster_year,
                 roster_id=roster_id,
+                weekly_off_mode=weekly_off_mode,
+                weekly_offs_per_week=weekly_offs_per_week,
+                use_preferences=use_preferences,
             )
 
             allocations_to_insert: list[dict[str, Any]] = []
@@ -2625,6 +2962,10 @@ def commit_generated_monthly_roster(
             "total_assigned_staff": int(preview["total_assigned_staff"]),
             "total_shortage": int(preview["total_shortage"]),
             "is_fully_staffed": bool(preview["is_fully_staffed"]),
+            "weekly_off_mode": preview.get("weekly_off_mode", "strict_rules"),
+            "use_preferences": bool(preview.get("use_preferences", False)),
+            "preference_fit_pct": preview.get("preference_fit_pct"),
+            "weekly_off_equity": preview.get("weekly_off_equity"),
             "shortages": shortages,
             "message": message,
         }
@@ -5367,6 +5708,27 @@ def _transition_roster_status(
                     {"roster_id": roster_id},
                 ).scalar_one()
             )
+            try:
+                from app.services.roster_enhancements_service import emit_roster_notification
+
+                emit_roster_notification(
+                    db,
+                    roster_id=roster_id,
+                    severity="info",
+                    event_type=(
+                        "ROSTER_PUBLISHED"
+                        if target_canonical == "Published"
+                        else "ROSTER_FINALISED"
+                    ),
+                    title=f"Roster #{roster_id} {target_canonical}",
+                    message=(
+                        f"Roster #{roster_id} ({int(updated_row['year']):04d}-{int(updated_row['month']):02d} "
+                        f"v{int(updated_row['version'])}) moved from {previous_canonical} to "
+                        f"{target_canonical} with {entry_count} scheduled entry/entries."
+                    ),
+                )
+            except SQLAlchemyError:
+                pass
             savepoint.commit()
         except Exception:
             if savepoint is not None:
@@ -5887,6 +6249,283 @@ def list_roster_audit_history(
     except SQLAlchemyError as exc:
         logger.exception("Database error querying roster entry audit history")
         raise RuntimeError("Failed to retrieve audit history from the database.") from exc
+    finally:
+        if not caller_had_transaction and db.in_transaction():
+            db.rollback()
+
+
+def export_roster_data(
+    db: Session,
+    *,
+    roster_id: int,
+    export_format: str = "csv",
+    roster_date: date | datetime | str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    employee_id: int | None = None,
+    process_id: int | None = None,
+    brand_id: int | None = None,
+    schedule_status: str | None = None,
+    include_summary: bool = True,
+) -> dict[str, Any]:
+    """
+    Export matching roster entries (and optional staffing summary sheet for XLSX)
+    to downloadable CSV, Excel (.xlsx), or Google Sheets-ready TSV bytes.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+
+    fmt = str(export_format or "").strip().lower()
+    if fmt not in {"csv", "xlsx", "tsv"}:
+        raise ValueError("export_format must be one of: csv, xlsx, tsv.")
+
+    validated_employee_id = _validate_optional_positive_int(employee_id, "employee_id")
+    validated_process_id = _validate_optional_positive_int(process_id, "process_id")
+    validated_brand_id = _validate_optional_positive_int(brand_id, "brand_id")
+
+    parsed_roster_date = _parse_roster_date(roster_date) if roster_date is not None else None
+    parsed_start_date = _parse_roster_date(start_date) if start_date is not None else None
+    parsed_end_date = _parse_roster_date(end_date) if end_date is not None else None
+
+    if parsed_roster_date is not None and (
+        parsed_start_date is not None or parsed_end_date is not None
+    ):
+        raise ValueError("roster_date cannot be combined with start_date or end_date.")
+    if (
+        parsed_start_date is not None
+        and parsed_end_date is not None
+        and parsed_end_date < parsed_start_date
+    ):
+        raise ValueError("end_date cannot be earlier than start_date.")
+
+    canonical_schedule_status: str | None = None
+    if schedule_status is not None:
+        canonical_schedule_status = VALID_SCHEDULE_STATUS_MAP.get(
+            _normalize_status(schedule_status)
+        )
+        if canonical_schedule_status is None:
+            allowed_statuses = ", ".join(VALID_SCHEDULE_STATUS_MAP.values())
+            raise ValueError(
+                f"Invalid schedule_status '{schedule_status}'. Allowed values: {allowed_statuses}."
+            )
+
+    caller_had_transaction = db.in_transaction()
+    try:
+        roster_row = (
+            db.execute(
+                text(
+                    """
+                    SELECT roster_id, month, year, version, status
+                    FROM rosters
+                    WHERE roster_id = :roster_id
+                    """
+                ),
+                {"roster_id": roster_id},
+            )
+            .mappings()
+            .first()
+        )
+        if roster_row is None:
+            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
+
+        roster_month = int(roster_row["month"])
+        roster_year = int(roster_row["year"])
+        roster_version = int(roster_row["version"])
+
+        for field_label, dt_val in (
+            ("roster_date", parsed_roster_date),
+            ("start_date", parsed_start_date),
+            ("end_date", parsed_end_date),
+        ):
+            if dt_val is not None and (
+                dt_val.month != roster_month or dt_val.year != roster_year
+            ):
+                raise ValueError(
+                    f"Roster ID {roster_id} ({roster_year:04d}-{roster_month:02d}) does not "
+                    f"match requested {field_label} ({dt_val.year:04d}-{dt_val.month:02d})."
+                )
+
+        where_sql, base_params = _build_roster_entries_filter_clause(
+            roster_id=roster_id,
+            parsed_roster_date=parsed_roster_date,
+            parsed_start_date=parsed_start_date,
+            parsed_end_date=parsed_end_date,
+            employee_id=validated_employee_id,
+            process_id=validated_process_id,
+            brand_id=validated_brand_id,
+            canonical_schedule_status=canonical_schedule_status,
+        )
+
+        entry_rows = (
+            db.execute(
+                text(
+                    f"""
+                    SELECT
+                        re.entry_id,
+                        re.roster_date,
+                        re.schedule_status,
+                        re.shift_start,
+                        re.shift_end,
+                        re.is_manual_change,
+                        e.employee_id,
+                        e.employee_code,
+                        e.full_name AS employee_full_name,
+                        p.process_id,
+                        p.process_code,
+                        p.process_name,
+                        b.brand_id,
+                        b.brand_code,
+                        b.brand_name,
+                        ea.assignment_id
+                    FROM roster_entries re
+                    INNER JOIN employees e ON e.employee_id = re.employee_id
+                    INNER JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
+                    INNER JOIN processes p ON p.process_id = ea.process_id
+                    INNER JOIN brands b ON b.brand_id = ea.brand_id
+                    WHERE {where_sql}
+                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
+                    """
+                ),
+                base_params,
+            )
+            .mappings()
+            .all()
+        )
+
+        headers = [
+            "Entry ID",
+            "Roster Date",
+            "Weekday",
+            "Employee ID",
+            "Employee Code",
+            "Employee Name",
+            "Brand Code",
+            "Brand Name",
+            "Process Code",
+            "Process Name",
+            "Assignment ID",
+            "Schedule Status",
+            "Shift Start",
+            "Shift End",
+            "Source",
+        ]
+        rows: list[list[Any]] = []
+        for r in entry_rows:
+            dt: date = r["roster_date"]
+            rows.append(
+                [
+                    int(r["entry_id"]),
+                    dt.isoformat(),
+                    dt.strftime("%A"),
+                    int(r["employee_id"]),
+                    r["employee_code"],
+                    r["employee_full_name"],
+                    r["brand_code"],
+                    r["brand_name"],
+                    r["process_code"],
+                    r["process_name"],
+                    int(r["assignment_id"]),
+                    r["schedule_status"],
+                    r["shift_start"].isoformat() if r["shift_start"] is not None else "",
+                    r["shift_end"].isoformat() if r["shift_end"] is not None else "",
+                    "Manual Edit" if r["is_manual_change"] else "Auto-Generated",
+                ]
+            )
+
+        base_filename = f"roster_{roster_year:04d}_{roster_month:02d}_v{roster_version}_id{roster_id}"
+        if fmt == "csv":
+            return {
+                "content": export_rows_to_csv_bytes(headers, rows),
+                "media_type": "text/csv; charset=utf-8",
+                "filename": f"{base_filename}.csv",
+                "row_count": len(rows),
+            }
+        if fmt == "tsv":
+            tsv_text = export_rows_to_tsv_text(headers, rows)
+            return {
+                "content": tsv_text.encode("utf-8"),
+                "media_type": "text/tab-separated-values; charset=utf-8",
+                "filename": f"{base_filename}.tsv",
+                "row_count": len(rows),
+            }
+
+        sheets: list[dict[str, Any]] = [
+            {"name": "Schedule Entries", "headers": headers, "rows": rows}
+        ]
+        if include_summary:
+            summary = get_roster_summary(db=db, roster_id=roster_id)
+            summary_headers = [
+                "Process ID",
+                "Process Code",
+                "Process Name",
+                "Operational Days",
+                "Fully Staffed Days",
+                "Required Staff",
+                "Assigned Working Staff",
+                "Total Shortage",
+                "Status",
+            ]
+            summary_rows = [
+                [
+                    p["process_id"],
+                    p["process_code"],
+                    p["process_name"],
+                    p["operational_days"],
+                    p["fully_staffed_days"],
+                    p["required_staff"],
+                    p["assigned_staff"],
+                    p["shortage"],
+                    "Sufficient" if p["is_fully_staffed"] else f"Short ({p['shortage']})",
+                ]
+                for p in summary["process_breakdown"]
+            ]
+            daily_headers = [
+                "Date",
+                "Operational Day",
+                "Required Staff",
+                "Assigned Staff",
+                "Shortage",
+                "Saved Entries",
+            ]
+            daily_rows = [
+                [
+                    d["date"],
+                    "Yes" if d["is_operational_day"] else "No",
+                    d["total_required_staff"],
+                    d["total_assigned_staff"],
+                    d["total_shortage"],
+                    d["total_entries"],
+                ]
+                for d in summary["daily_rosters"]
+            ]
+            sheets.append(
+                {
+                    "name": "Process Summary",
+                    "headers": summary_headers,
+                    "rows": summary_rows,
+                }
+            )
+            sheets.append(
+                {
+                    "name": "Daily Coverage",
+                    "headers": daily_headers,
+                    "rows": daily_rows,
+                }
+            )
+
+        return {
+            "content": export_sheets_to_xlsx_bytes(sheets),
+            "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "filename": f"{base_filename}.xlsx",
+            "row_count": len(rows),
+        }
+    except (RosterNotFoundError, ValueError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception("Database error exporting roster_id=%s", roster_id)
+        raise RuntimeError("Failed to export roster data from the database.") from exc
     finally:
         if not caller_had_transaction and db.in_transaction():
             db.rollback()

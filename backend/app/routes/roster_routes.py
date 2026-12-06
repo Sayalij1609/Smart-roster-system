@@ -2,7 +2,7 @@ from datetime import date, time
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from app.services.roster_service import (
     create_roster,
     create_roster_entry,
     delete_roster_entry,
+    export_roster_data,
     finalise_roster,
     generate_monthly_roster,
     get_eligible_employees,
@@ -108,6 +109,7 @@ class DailyRosterPreviewOut(BaseModel):
     total_required_staff: int
     total_assigned_staff: int
     total_shortage: int
+    rotating_rest_employee_ids: list[int] = Field(default_factory=list)
     processes: list[MonthlyProcessAllocationOut]
 
 
@@ -123,6 +125,10 @@ class MonthlyRosterPreviewResponse(BaseModel):
     total_assigned_staff: int
     total_shortage: int
     is_fully_staffed: bool
+    weekly_off_mode: str = "strict_rules"
+    use_preferences: bool = False
+    preference_fit_pct: float | None = None
+    weekly_off_equity: dict[str, Any] | None = None
     daily_rosters: list[DailyRosterPreviewOut]
     message: str
 
@@ -490,6 +496,20 @@ def read_monthly_preview(
         gt=0,
         description="Optional target Draft roster ID",
     ),
+    weekly_off_mode: Literal["strict_rules", "fair_rotating"] = Query(
+        default="strict_rules",
+        description="Weekly off handling: 'strict_rules' or 'fair_rotating'",
+    ),
+    weekly_offs_per_week: int = Query(
+        default=1,
+        ge=1,
+        le=2,
+        description="Target rotating weekly offs per employee per week (1 or 2)",
+    ),
+    use_preferences: bool = Query(
+        default=False,
+        description="Apply saved employee scheduling preferences as soft ranking weights",
+    ),
     db: Session = Depends(get_db),
 ):
     """
@@ -502,6 +522,9 @@ def read_monthly_preview(
             month=month,
             year=year,
             roster_id=roster_id,
+            weekly_off_mode=weekly_off_mode,
+            weekly_offs_per_week=weekly_offs_per_week,
+            use_preferences=use_preferences,
         )
     except (ProcessNotFoundError, RosterNotFoundError, RosterEntryNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -877,6 +900,20 @@ class RosterGenerateRequest(BaseModel):
         max_length=100,
         description="Optional operator name recorded in roster_entry_audit",
     )
+    weekly_off_mode: Literal["strict_rules", "fair_rotating"] = Field(
+        default="strict_rules",
+        description="Weekly off policy: 'strict_rules' or 'fair_rotating'",
+    )
+    weekly_offs_per_week: int = Field(
+        default=1,
+        ge=1,
+        le=2,
+        description="Target rotating weekly offs per employee per week (1 or 2)",
+    )
+    use_preferences: bool = Field(
+        default=False,
+        description="Apply soft employee scheduling preferences during generation",
+    )
 
     @model_validator(mode="after")
     def validate_shift_window(self) -> "RosterGenerateRequest":
@@ -911,6 +948,10 @@ class RosterGenerateResponse(RosterMetadataOut):
     total_assigned_staff: int
     total_shortage: int
     is_fully_staffed: bool
+    weekly_off_mode: str = "strict_rules"
+    use_preferences: bool = False
+    preference_fit_pct: float | None = None
+    weekly_off_equity: dict[str, Any] | None = None
     shortages: list[GeneratedShortageOut]
     message: str
 
@@ -1126,6 +1167,9 @@ def generate_and_save_roster_endpoint(
             shift_start=payload.shift_start if payload is not None else None,
             shift_end=payload.shift_end if payload is not None else None,
             changed_by=payload.changed_by if payload is not None else None,
+            weekly_off_mode=payload.weekly_off_mode if payload is not None else "strict_rules",
+            weekly_offs_per_week=payload.weekly_offs_per_week if payload is not None else 1,
+            use_preferences=payload.use_preferences if payload is not None else False,
         )
     except (ProcessNotFoundError, RosterNotFoundError, RosterEntryNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1214,4 +1258,61 @@ def read_roster_dashboard_summary(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while retrieving roster summary.",
+        ) from exc
+
+
+@rosters_router.get(
+    "/{roster_id}/export",
+    status_code=status.HTTP_200_OK,
+    summary="Export filtered roster entries to CSV, Excel (.xlsx), or TSV for Google Sheets",
+)
+def export_roster_endpoint(
+    roster_id: int = Path(..., gt=0, description="Target roster ID"),
+    export_format: Literal["csv", "xlsx", "tsv"] = Query(
+        default="csv",
+        alias="format",
+        description="Output format: csv, xlsx, or tsv",
+    ),
+    roster_date: date | None = Query(default=None),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    employee_id: int | None = Query(default=None, gt=0),
+    process_id: int | None = Query(default=None, gt=0),
+    brand_id: int | None = Query(default=None, gt=0),
+    schedule_status: str | None = Query(default=None),
+    include_summary: bool = Query(default=True),
+    db: Session = Depends(get_db),
+):
+    try:
+        exported = export_roster_data(
+            db=db,
+            roster_id=roster_id,
+            export_format=export_format,
+            roster_date=roster_date,
+            start_date=start_date,
+            end_date=end_date,
+            employee_id=employee_id,
+            process_id=process_id,
+            brand_id=brand_id,
+            schedule_status=schedule_status,
+            include_summary=include_summary,
+        )
+        headers = {
+            "Content-Disposition": f'attachment; filename="{exported["filename"]}"',
+            "X-Export-Row-Count": str(exported["row_count"]),
+        }
+        return Response(
+            content=exported["content"],
+            media_type=exported["media_type"],
+            headers=headers,
+        )
+    except RosterNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in GET /api/rosters/%s/export", roster_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while exporting roster data.",
         ) from exc

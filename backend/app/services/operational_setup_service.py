@@ -24,6 +24,36 @@ from app.services.master_data_service import (
 
 logger = logging.getLogger(__name__)
 
+
+def _maybe_reconcile_unavailability(
+    db: Session,
+    *,
+    employee_id: int,
+    trigger_type: str,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    single_date: date | None = None,
+    target_weekday: int | None = None,
+    new_entry_status: str = "Leave",
+    auto_regenerate: bool = True,
+) -> dict[str, Any]:
+    """Run Draft reconciliation and Published conflict notifications on unavailability updates."""
+    from app.services.roster_enhancements_service import (
+        reconcile_rosters_after_unavailability,
+    )
+
+    return reconcile_rosters_after_unavailability(
+        db,
+        employee_id=employee_id,
+        trigger_type=trigger_type,
+        start_date=start_date,
+        end_date=end_date,
+        single_date=single_date,
+        target_weekday=target_weekday,
+        new_entry_status=new_entry_status,
+        auto_regenerate=auto_regenerate,
+    )
+
 WEEKDAY_NAMES: tuple[str, ...] = (
     "Sunday",
     "Monday",
@@ -430,6 +460,7 @@ def create_employee_availability(
     availability_type: str,
     effective_from: date | str,
     effective_to: date | str | None = None,
+    auto_regenerate: bool = True,
 ) -> dict[str, Any]:
     _validate_positive_id(employee_id, "employee_id")
     clean_dow = _validate_weekday(day_of_week)
@@ -470,6 +501,19 @@ def create_employee_availability(
             ).scalar_one()
         )
         res = _fetch_availability_row(db, new_id)
+        if clean_type == "Weekly Off":
+            res["auto_regeneration"] = _maybe_reconcile_unavailability(
+                db,
+                employee_id=employee_id,
+                trigger_type="Weekly Off Rule",
+                start_date=clean_from,
+                end_date=clean_to,
+                target_weekday=clean_dow,
+                new_entry_status="Weekly Off",
+                auto_regenerate=auto_regenerate,
+            )
+        else:
+            res["auto_regeneration"] = None
         res["message"] = "Employee availability rule created successfully."
         return res
 
@@ -488,6 +532,7 @@ def setup_employee_weekly_availability(
     effective_from: date | str,
     effective_to: date | str | None = None,
     days: list[dict[str, Any]],
+    auto_regenerate: bool = True,
 ) -> dict[str, Any]:
     _validate_positive_id(employee_id, "employee_id")
     clean_from = _parse_required_date(effective_from, "effective_from")
@@ -569,11 +614,50 @@ def setup_employee_weekly_availability(
             .all()
         )
         items = [_serialize_availability(dict(r)) for r in rows]
+        replaced_all: list[dict[str, Any]] = []
+        shortages_all: list[dict[str, Any]] = []
+        alerts_all: list[dict[str, Any]] = []
+        affected_total = 0
+        for dow, atype in normalized_days:
+            if atype == "Weekly Off":
+                regen = _maybe_reconcile_unavailability(
+                    db,
+                    employee_id=employee_id,
+                    trigger_type="Weekly Off Weekly Setup",
+                    start_date=clean_from,
+                    end_date=clean_to,
+                    target_weekday=dow,
+                    new_entry_status="Weekly Off",
+                    auto_regenerate=auto_regenerate,
+                )
+                affected_total += int(regen.get("affected_draft_entries", 0))
+                replaced_all.extend(regen.get("replaced_slots", []))
+                shortages_all.extend(regen.get("unfilled_shortages", []))
+                alerts_all.extend(regen.get("published_alerts", []))
+
+        auto_regen_summary = (
+            {
+                "triggered": bool(replaced_all or shortages_all or alerts_all or affected_total),
+                "trigger_type": "Weekly Off Weekly Setup",
+                "affected_draft_entries": affected_total,
+                "replaced_slots": replaced_all,
+                "unfilled_shortages": shortages_all,
+                "published_alerts": alerts_all,
+                "message": (
+                    f"Auto-reassigned {len(replaced_all)} Draft slot(s)"
+                    if replaced_all
+                    else "Weekly availability setup saved."
+                ),
+            }
+            if (replaced_all or shortages_all or alerts_all or affected_total)
+            else None
+        )
         return {
             "employee_id": int(emp["employee_id"]),
             "employee_name": emp["full_name"],
             "created_count": len(items),
             "items": items,
+            "auto_regeneration": auto_regen_summary,
             "message": f"Created {len(items)} weekly availability rule(s) for {emp['full_name']}.",
         }
 
@@ -586,7 +670,11 @@ def setup_employee_weekly_availability(
 
 
 def update_employee_availability(
-    db: Session, availability_id: int, **updates: Any
+    db: Session,
+    availability_id: int,
+    *,
+    auto_regenerate: bool = True,
+    **updates: Any,
 ) -> dict[str, Any]:
     _validate_positive_id(availability_id, "availability_id")
     allowed = {"employee_id", "day_of_week", "availability_type", "effective_from", "effective_to"}
@@ -671,6 +759,19 @@ def update_employee_availability(
             },
         )
         res = _fetch_availability_row(db, availability_id)
+        if final_type == "Weekly Off":
+            res["auto_regeneration"] = _maybe_reconcile_unavailability(
+                db,
+                employee_id=final_eid,
+                trigger_type="Weekly Off Availability Update",
+                start_date=final_from,
+                end_date=final_to,
+                target_weekday=final_dow,
+                new_entry_status="Weekly Off",
+                auto_regenerate=auto_regenerate,
+            )
+        else:
+            res["auto_regeneration"] = None
         res["message"] = "Employee availability rule updated successfully."
         return res
 
@@ -918,6 +1019,7 @@ def create_leave(
     reason: str | None = None,
     status: str | None = "Pending",
     approved_by: str | None = None,
+    auto_regenerate: bool = True,
 ) -> dict[str, Any]:
     _validate_positive_id(employee_id, "employee_id")
     clean_start = _parse_required_date(start_date, "start_date")
@@ -964,6 +1066,18 @@ def create_leave(
             ).scalar_one()
         )
         res = _fetch_leave_row(db, new_id)
+        if clean_status == "Approved":
+            res["auto_regeneration"] = _maybe_reconcile_unavailability(
+                db,
+                employee_id=employee_id,
+                trigger_type="Approved Leave",
+                start_date=clean_start,
+                end_date=clean_end,
+                new_entry_status="Leave",
+                auto_regenerate=auto_regenerate,
+            )
+        else:
+            res["auto_regeneration"] = None
         res["message"] = "Leave request created successfully."
         return res
 
@@ -975,7 +1089,13 @@ def create_leave(
     )
 
 
-def update_leave(db: Session, leave_id: int, **updates: Any) -> dict[str, Any]:
+def update_leave(
+    db: Session,
+    leave_id: int,
+    *,
+    auto_regenerate: bool = True,
+    **updates: Any,
+) -> dict[str, Any]:
     _validate_positive_id(leave_id, "leave_id")
     allowed = {
         "employee_id",
@@ -1076,6 +1196,18 @@ def update_leave(db: Session, leave_id: int, **updates: Any) -> dict[str, Any]:
             },
         )
         res = _fetch_leave_row(db, leave_id)
+        if final_status == "Approved":
+            res["auto_regeneration"] = _maybe_reconcile_unavailability(
+                db,
+                employee_id=final_eid,
+                trigger_type="Approved Leave",
+                start_date=final_start,
+                end_date=final_end,
+                new_entry_status="Leave",
+                auto_regenerate=auto_regenerate,
+            )
+        else:
+            res["auto_regeneration"] = None
         res["message"] = "Leave request updated successfully."
         return res
 
@@ -1337,6 +1469,7 @@ def create_comp_off(
     off_date: date | str | None = None,
     status: str | None = "Pending",
     approved_by: str | None = None,
+    auto_regenerate: bool = True,
 ) -> dict[str, Any]:
     _validate_positive_id(employee_id, "employee_id")
     clean_earned = _parse_required_date(earned_date, "earned_date")
@@ -1379,6 +1512,17 @@ def create_comp_off(
             ).scalar_one()
         )
         res = _fetch_comp_off_row(db, new_id)
+        if clean_status == "Approved" and clean_off is not None:
+            res["auto_regeneration"] = _maybe_reconcile_unavailability(
+                db,
+                employee_id=employee_id,
+                trigger_type="Approved Comp-Off",
+                single_date=clean_off,
+                new_entry_status="Comp-Off",
+                auto_regenerate=auto_regenerate,
+            )
+        else:
+            res["auto_regeneration"] = None
         res["message"] = "Comp-off record created successfully."
         return res
 
@@ -1390,7 +1534,13 @@ def create_comp_off(
     )
 
 
-def update_comp_off(db: Session, comp_off_id: int, **updates: Any) -> dict[str, Any]:
+def update_comp_off(
+    db: Session,
+    comp_off_id: int,
+    *,
+    auto_regenerate: bool = True,
+    **updates: Any,
+) -> dict[str, Any]:
     _validate_positive_id(comp_off_id, "comp_off_id")
     allowed = {"employee_id", "earned_date", "off_date", "status", "approved_by"}
     _validate_update_keys(updates, allowed, "comp-off")
@@ -1471,6 +1621,17 @@ def update_comp_off(db: Session, comp_off_id: int, **updates: Any) -> dict[str, 
             },
         )
         res = _fetch_comp_off_row(db, comp_off_id)
+        if final_status == "Approved" and final_off is not None:
+            res["auto_regeneration"] = _maybe_reconcile_unavailability(
+                db,
+                employee_id=final_eid,
+                trigger_type="Approved Comp-Off",
+                single_date=final_off,
+                new_entry_status="Comp-Off",
+                auto_regenerate=auto_regenerate,
+            )
+        else:
+            res["auto_regeneration"] = None
         res["message"] = "Comp-off record updated successfully."
         return res
 

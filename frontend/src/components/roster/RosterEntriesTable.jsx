@@ -1,4 +1,4 @@
-import { CalendarX2, Pencil, Trash2 } from 'lucide-react';
+import { CalendarX2, Pencil, ShieldAlert, Trash2 } from 'lucide-react';
 
 const SCHEDULE_STATUS_BADGES = {
   Working: 'border-emerald-200 bg-emerald-50 text-emerald-700',
@@ -25,10 +25,13 @@ function RosterEntriesTable({
   onClearFilters,
   onEditEntry,
   onDeleteEntry,
+  onAmendEntry,
 }) {
   const isDraft = rosterStatus === 'Draft';
+  const isPublished = rosterStatus === 'Published';
   const canEdit = isDraft && typeof onEditEntry === 'function';
   const canDelete = isDraft && typeof onDeleteEntry === 'function';
+  const canAmend = isPublished && typeof onAmendEntry === 'function';
   const editTooltip = isDraft
     ? 'Edit roster entry'
     : `Read-only: ${rosterStatus} rosters cannot be edited`;
@@ -210,6 +213,19 @@ function RosterEntriesTable({
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
+
+                      {canAmend ? (
+                        <button
+                          type="button"
+                          onClick={() => onAmendEntry(entry)}
+                          title="Emergency amend published entry with audit & notification"
+                          aria-label={`Amend published entry ${entry.entry_id}`}
+                          className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 text-xs font-semibold text-amber-800 transition hover:bg-amber-100"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          <span>Amend</span>
+                        </button>
+                      ) : null}
 
                       <button
                         type="button"

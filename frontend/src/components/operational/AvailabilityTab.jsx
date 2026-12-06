@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
-import { CalendarClock, Info, Loader2, Search, SlidersHorizontal } from 'lucide-react';
+import { CalendarClock, Info, Loader2, Scale, Search, SlidersHorizontal } from 'lucide-react';
+import FairWeeklyOffModal from './FairWeeklyOffModal';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { useMasterEntityActions } from '../../hooks/useMasterEntityActions';
 import { useMasterListQuery } from '../../hooks/useMasterListQuery';
@@ -462,6 +463,7 @@ function AvailabilityTab() {
   const [activeOnFilter, setActiveOnFilter] = useState('');
   const [page, setPage] = useState(1);
   const [weeklyModalOpen, setWeeklyModalOpen] = useState(false);
+  const [fairBalanceOpen, setFairBalanceOpen] = useState(false);
 
   const debouncedSearch = useDebouncedValue(searchInput.trim(), 250);
 
@@ -506,9 +508,12 @@ function AvailabilityTab() {
       const updated = await updateAvailability(record.availability_id, {
         availability_type: nextType,
       });
+      const regenMsg = updated?.auto_regeneration?.triggered
+        ? ` • ${updated.auto_regeneration.message}`
+        : '';
       actions.setFeedback({
         type: 'success',
-        message: `${record.employee_name} on ${record.weekday_name} set to ${updated.availability_type}.`,
+        message: `${record.employee_name} on ${record.weekday_name} set to ${updated.availability_type}.${regenMsg}`,
       });
       availabilityQuery.reload();
     } catch (err) {
@@ -659,14 +664,24 @@ function AvailabilityTab() {
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={() => setWeeklyModalOpen(true)}
-                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-sky-800 transition hover:bg-sky-100"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span>7-Day Weekly Setup</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWeeklyModalOpen(true)}
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-sky-800 transition hover:bg-sky-100"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>7-Day Weekly Setup</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFairBalanceOpen(true)}
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 text-xs font-semibold text-teal-800 transition hover:bg-teal-100"
+                >
+                  <Scale className="h-3.5 w-3.5" />
+                  <span>Balance Weekly Offs</span>
+                </button>
+              </div>
             </div>
           </div>
         }
@@ -760,9 +775,26 @@ function AvailabilityTab() {
           onClose={() => setWeeklyModalOpen(false)}
           onSuccess={(response) => {
             setWeeklyModalOpen(false);
+            const regenMsg = response?.auto_regeneration?.triggered
+              ? ` • ${response.auto_regeneration.message}`
+              : '';
             actions.setFeedback({
               type: 'success',
-              message: response?.message || 'Weekly availability configured.',
+              message: `${response?.message || 'Weekly availability configured.'}${regenMsg}`,
+            });
+            availabilityQuery.reload();
+          }}
+        />
+      ) : null}
+
+      {fairBalanceOpen ? (
+        <FairWeeklyOffModal
+          onClose={() => setFairBalanceOpen(false)}
+          onApplied={(response) => {
+            setFairBalanceOpen(false);
+            actions.setFeedback({
+              type: 'success',
+              message: response?.message || 'Balanced weekly offs applied successfully.',
             });
             availabilityQuery.reload();
           }}

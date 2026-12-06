@@ -26,6 +26,9 @@ export async function getMonthlyPreview(month, year, rosterId, options = {}) {
     month,
     year,
     roster_id: rosterId,
+    weekly_off_mode: options.weekly_off_mode,
+    weekly_offs_per_week: options.weekly_offs_per_week,
+    use_preferences: options.use_preferences,
   });
 
   const response = await api.get('/api/roster/monthly-preview', {
@@ -302,6 +305,9 @@ export async function generateAndSaveRoster(
     shift_start: payload.shift_start ? payload.shift_start : null,
     shift_end: payload.shift_end ? payload.shift_end : null,
     changed_by: trimmedChangedBy || null,
+    weekly_off_mode: payload.weekly_off_mode || 'strict_rules',
+    weekly_offs_per_week: payload.weekly_offs_per_week || 1,
+    use_preferences: Boolean(payload.use_preferences),
   };
 
   const response = await api.post(
@@ -334,6 +340,219 @@ export async function getAuditHistory(params = {}, options = {}) {
   const cleanParams = cleanQueryParams(params);
   const response = await api.get('/api/roster/audit-history', {
     params: cleanParams,
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+/**
+ * Download filtered roster entries as CSV or multi-sheet Excel (.xlsx),
+ * or return TSV text ready to paste into Google Sheets.
+ */
+export async function exportRoster(rosterId, format = 'csv', filters = {}, options = {}) {
+  const parsedRosterId = Number(rosterId);
+  if (!Number.isInteger(parsedRosterId) || parsedRosterId <= 0) {
+    throw new Error('Roster ID must be a positive integer.');
+  }
+
+  const normalizedFormat = String(format || 'csv').toLowerCase();
+  const cleanParams = cleanQueryParams({
+    format: normalizedFormat,
+    roster_date: filters.roster_date,
+    start_date: filters.start_date,
+    end_date: filters.end_date,
+    employee_id: filters.employee_id,
+    process_id: filters.process_id,
+    brand_id: filters.brand_id,
+    schedule_status: filters.schedule_status,
+    include_summary: options.include_summary ?? true,
+  });
+
+  if (normalizedFormat === 'tsv') {
+    const response = await api.get(`/api/rosters/${parsedRosterId}/export`, {
+      params: cleanParams,
+      responseType: 'text',
+      signal: options.signal,
+    });
+    return {
+      format: 'tsv',
+      text: typeof response.data === 'string' ? response.data : String(response.data ?? ''),
+      rowCount: Number(response.headers?.['x-export-row-count'] ?? 0),
+    };
+  }
+
+  try {
+    const response = await api.get(`/api/rosters/${parsedRosterId}/export`, {
+      params: cleanParams,
+      responseType: 'blob',
+      signal: options.signal,
+    });
+    const disposition = response.headers?.['content-disposition'] || '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename =
+      match?.[1] || `roster_${parsedRosterId}.${normalizedFormat}`;
+    const blobUrl = window.URL.createObjectURL(response.data);
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.URL.revokeObjectURL(blobUrl);
+
+    return {
+      format: normalizedFormat,
+      filename,
+      rowCount: Number(response.headers?.['x-export-row-count'] ?? 0),
+    };
+  } catch (err) {
+    if (err?.response?.data instanceof Blob) {
+      try {
+        const textBody = await err.response.data.text();
+        const jsonBody = JSON.parse(textBody);
+        err.response.data = jsonBody;
+      } catch {
+        // leave blob if unparseable
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Fetch ranked backup employees (and cross-process secondary candidates) for a process/date.
+ */
+export async function getBackupRecommendations(params = {}, options = {}) {
+  const cleanParams = cleanQueryParams(params);
+  const response = await api.get('/api/roster/backups', {
+    params: cleanParams,
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+/**
+ * Compare two saved rosters side-by-side (coverage, workload fairness, slot diffs).
+ */
+export async function compareRosters(leftRosterId, rightRosterId, options = {}) {
+  const response = await api.get('/api/rosters/compare', {
+    params: {
+      left_roster_id: Number(leftRosterId),
+      right_roster_id: Number(rightRosterId),
+    },
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+/**
+ * Simulate and compare alternative monthly generation strategies without saving.
+ */
+export async function compareAllocationStrategies(params = {}, options = {}) {
+  const cleanParams = cleanQueryParams(params);
+  const response = await api.get('/api/roster/compare-strategies', {
+    params: cleanParams,
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+/**
+ * Analyze weekly-off and weekend shift fairness equity for a roster.
+ */
+export async function getWeeklyOffEquity(rosterId, params = {}, options = {}) {
+  const numericRosterId = Number(rosterId);
+  if (!Number.isFinite(numericRosterId) || numericRosterId <= 0) {
+    throw new Error('A valid positive roster ID is required.');
+  }
+
+  const response = await api.get(`/api/rosters/${numericRosterId}/weekly-off-equity`, {
+    params: cleanQueryParams({
+      process_id: params.process_id !== undefined && params.process_id !== '' ? Number(params.process_id) : undefined,
+    }),
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+/**
+ * Preview or apply fair round-robin recurring weekly-off rules across active employees.
+ */
+export async function balanceTeamWeeklyOffs(payload = {}, options = {}) {
+  const response = await api.post('/api/operational/availability/fair-weekly-offs', payload, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function getRosterApprovals(rosterId, options = {}) {
+  const response = await api.get(`/api/rosters/${Number(rosterId)}/approvals`, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function submitRosterForApproval(rosterId, payload = {}, options = {}) {
+  const response = await api.post(`/api/rosters/${Number(rosterId)}/submit-approval`, payload, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function reviewRosterApprovalStage(rosterId, stage, payload = {}, options = {}) {
+  const slug = stage === 'Pod Lead' ? 'pod-approve' : 'ops-approve';
+  const response = await api.post(`/api/rosters/${Number(rosterId)}/${slug}`, payload, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function amendPublishedRoster(rosterId, payload = {}, options = {}) {
+  const response = await api.post(`/api/rosters/${Number(rosterId)}/amend`, payload, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function listNotifications(params = {}, options = {}) {
+  const clean = cleanQueryParams(params);
+  const response = await api.get('/api/notifications', {
+    params: clean,
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function markNotificationRead(notificationId, options = {}) {
+  const response = await api.patch(`/api/notifications/${Number(notificationId)}/read`, null, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function markAllNotificationsRead(options = {}) {
+  const response = await api.post('/api/notifications/mark-all-read', null, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function explainConflict(conflictId, options = {}) {
+  const response = await api.get(`/api/roster/conflicts/${Number(conflictId)}/explain`, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function explainValidationRun(validationId, options = {}) {
+  const response = await api.post(`/api/roster/validation/${Number(validationId)}/explain`, null, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+export async function getAiStatus(options = {}) {
+  const response = await api.get('/api/roster/ai-status', {
     signal: options.signal,
   });
   return response.data;
@@ -436,3 +655,5 @@ export function parseRosterApiError(error, options = {}) {
       'An unexpected server error occurred while loading dashboard data.',
   };
 }
+
+

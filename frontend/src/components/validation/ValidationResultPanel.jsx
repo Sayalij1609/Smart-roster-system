@@ -1,12 +1,22 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Eye,
+  Lightbulb,
+  Loader2,
+  Sparkles,
+  UserCheck,
   XCircle,
 } from 'lucide-react';
+import {
+  explainConflict,
+  explainValidationRun,
+  parseRosterApiError,
+} from '../../services/rosterService';
 import { formatRosterMonthName } from '../../utils/rosterUtils';
 
 function getValidationStatusMeta(statusText) {
@@ -111,6 +121,55 @@ function ValidationResultPanel({ result }) {
   const [inspectedConflictId, setInspectedConflictId] = useState(null);
   const [showOnlyIssueDays, setShowOnlyIssueDays] = useState(false);
   const [expandedDayDate, setExpandedDayDate] = useState(null);
+  const [explanationsById, setExplanationsById] = useState({});
+  const [explainingId, setExplainingId] = useState(null);
+  const [explainError, setExplainError] = useState(null);
+  const [runSummary, setRunSummary] = useState(null);
+  const [explainingRun, setExplainingRun] = useState(false);
+
+  const handleExplainConflict = async (conflictId) => {
+    setInspectedConflictId(conflictId);
+    if (explanationsById[conflictId]) {
+      return;
+    }
+    setExplainError(null);
+    setExplainingId(conflictId);
+    try {
+      const data = await explainConflict(conflictId);
+      setExplanationsById((prev) => ({ ...prev, [conflictId]: data }));
+    } catch (err) {
+      const parsed = parseRosterApiError(err);
+      if (!parsed.isCanceled) {
+        setExplainError(parsed.message);
+      }
+    } finally {
+      setExplainingId(null);
+    }
+  };
+
+  const handleExplainRun = async () => {
+    if (!result?.validation_id || explainingRun) {
+      return;
+    }
+    setExplainError(null);
+    setExplainingRun(true);
+    try {
+      const data = await explainValidationRun(result.validation_id);
+      setRunSummary(data);
+      const mapped = {};
+      for (const item of data?.explanations || []) {
+        mapped[item.conflict_id] = item;
+      }
+      setExplanationsById((prev) => ({ ...prev, ...mapped }));
+    } catch (err) {
+      const parsed = parseRosterApiError(err);
+      if (!parsed.isCanceled) {
+        setExplainError(parsed.message);
+      }
+    } finally {
+      setExplainingRun(false);
+    }
+  };
 
   const statusMeta = getValidationStatusMeta(result.validation_status);
   const StatusIcon = statusMeta.Icon;
@@ -325,8 +384,54 @@ function ValidationResultPanel({ result }) {
               onChange={(event) => setConflictSearch(event.target.value)}
               className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-800 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
             />
+
+            {allConflicts.length > 0 ? (
+              <button
+                type="button"
+                onClick={handleExplainRun}
+                disabled={explainingRun}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 text-xs font-semibold text-white shadow-2xs transition hover:from-blue-700 hover:to-indigo-700 disabled:opacity-60"
+              >
+                {explainingRun ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span>AI Diagnose Run</span>
+              </button>
+            ) : null}
           </div>
         </div>
+
+        {runSummary ? (
+          <div className="border-b border-indigo-100 bg-gradient-to-r from-indigo-50/70 via-blue-50/60 to-sky-50/60 px-5 py-3.5 text-xs text-slate-800">
+            <div className="flex flex-wrap items-center gap-2 font-bold text-indigo-900">
+              <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+              <span>AI Diagnostic Overview</span>
+              <span className="rounded-full border border-indigo-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-indigo-700 uppercase">
+                {runSummary.generation_mode === 'groq'
+                  ? 'Groq AI'
+                  : runSummary.generation_mode === 'gemini'
+                    ? 'Gemini AI'
+                    : 'Rule Engine'}
+              </span>
+            </div>
+            {runSummary.ai_summary ? (
+              <p className="mt-1.5 rounded-lg border border-indigo-100 bg-white/80 px-3 py-2 font-medium text-indigo-950 leading-relaxed">
+                {runSummary.ai_summary}
+              </p>
+            ) : null}
+            <p className="mt-1 leading-relaxed text-slate-700">
+              {runSummary.executive_summary}
+            </p>
+          </div>
+        ) : null}
+
+        {explainError ? (
+          <div className="border-b border-rose-200 bg-rose-50 px-5 py-2.5 text-xs font-medium text-rose-800">
+            {explainError}
+          </div>
+        ) : null}
 
         {filteredConflicts.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-600">
@@ -423,20 +528,31 @@ function ValidationResultPanel({ result }) {
                       </td>
 
                       <td className="whitespace-nowrap px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setInspectedConflictId((prev) =>
-                              prev === conflict.conflict_id
-                                ? null
-                                : conflict.conflict_id
-                            )
-                          }
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50"
-                        >
-                          <Eye className="h-3 w-3" />
-                          <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleExplainConflict(conflict.conflict_id)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 font-semibold text-blue-700 transition hover:bg-blue-100"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            <span>Explain</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInspectedConflictId((prev) =>
+                                prev === conflict.conflict_id
+                                  ? null
+                                  : conflict.conflict_id
+                              )
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50"
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -447,21 +563,107 @@ function ValidationResultPanel({ result }) {
         )}
 
         {inspectedConflict && (
-          <div className="border-t border-slate-200 bg-slate-50 px-5 py-4 text-xs">
+          <div className="space-y-4 border-t border-slate-200 bg-slate-50 px-5 py-4 text-xs">
             <div className="flex items-center justify-between">
               <h4 className="font-semibold text-slate-900">
                 Conflict Detail — #{inspectedConflict.conflict_id} (
                 {inspectedConflict.conflict_type})
               </h4>
-              <button
-                type="button"
-                onClick={() => setInspectedConflictId(null)}
-                className="cursor-pointer font-semibold text-blue-600 hover:underline"
-              >
-                Close Detail
-              </button>
+              <div className="flex items-center gap-3">
+                {!explanationsById[inspectedConflict.conflict_id] ? (
+                  <button
+                    type="button"
+                    onClick={() => handleExplainConflict(inspectedConflict.conflict_id)}
+                    className="inline-flex cursor-pointer items-center gap-1 font-semibold text-indigo-600 hover:underline"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Generate AI Explanation</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setInspectedConflictId(null)}
+                  className="cursor-pointer font-semibold text-blue-600 hover:underline"
+                >
+                  Close Detail
+                </button>
+              </div>
             </div>
-            <pre className="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white p-3 text-slate-800">
+
+            {explainingId === inspectedConflict.conflict_id ? (
+              <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-white px-4 py-3 text-slate-600">
+                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                <span>Analyzing leave, availability, holiday, and backup eligibility facts...</span>
+              </div>
+            ) : explanationsById[inspectedConflict.conflict_id] ? (
+              (() => {
+                const exp = explanationsById[inspectedConflict.conflict_id];
+                return (
+                  <div className="space-y-3 rounded-xl border border-blue-200/80 bg-white p-4 shadow-2xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-slate-900">
+                        <Lightbulb className="h-4 w-4 text-amber-500" />
+                        Root-Cause Explanation &amp; Remediation Advisor
+                      </span>
+                      <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 uppercase">
+                        {exp.generation_mode === 'groq'
+                          ? 'Groq AI'
+                          : exp.generation_mode === 'gemini'
+                            ? 'Gemini AI'
+                            : 'Rule Engine'}
+                      </span>
+                    </div>
+
+                    {exp.ai_summary ? (
+                      <p className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3 py-2 text-indigo-950 leading-relaxed">
+                        {exp.ai_summary}
+                      </p>
+                    ) : null}
+
+                    <p className="leading-relaxed text-slate-800">{exp.root_cause_explanation}</p>
+                    <p className="text-slate-600">{exp.impact_analysis}</p>
+
+                    <div>
+                      <p className="font-bold text-slate-700 uppercase text-[11px]">Recommended Actions</p>
+                      <ul className="mt-1 list-disc space-y-1 pl-4 text-slate-700">
+                        {(exp.recommended_actions || []).map((act) => (
+                          <li key={act}>{act}</li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    {(exp.backup_candidates || []).length > 0 ? (
+                      <div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="flex items-center gap-1.5 font-bold text-emerald-800 uppercase text-[11px]">
+                            <UserCheck className="h-3.5 w-3.5" />
+                            Ready Eligible Backup Replacements
+                          </p>
+                          <Link
+                            to={`/roster-management?roster_id=${result.roster_id}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 transition hover:bg-blue-100"
+                          >
+                            Open Roster Management to Apply Backup
+                          </Link>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-2">
+                          {exp.backup_candidates.map((bk) => (
+                            <span
+                              key={bk.employee_id}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-900"
+                            >
+                              #{bk.fairness_rank} {bk.full_name} ({bk.employee_code}) · Score {bk.suitability_score}/100
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()
+            ) : null}
+
+            <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-3 text-slate-800">
               {JSON.stringify(inspectedConflict, null, 2)}
             </pre>
           </div>

@@ -676,9 +676,12 @@ function LeavesTab() {
           onClose={() => setStatusModal(null)}
           onSuccess={(updated) => {
             setStatusModal(null);
+            const regenMsg = updated?.auto_regeneration?.triggered
+              ? ` • ${updated.auto_regeneration.message}`
+              : '';
             actions.setFeedback({
               type: 'success',
-              message: `${updated.employee_name} leave marked as ${updated.status}.`,
+              message: `${updated.employee_name} leave marked as ${updated.status}.${regenMsg}`,
             });
             leavesQuery.reload();
           }}

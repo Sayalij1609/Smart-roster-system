@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  ArrowLeftRight,
   Calendar,
   Hash,
   Plus,
@@ -25,10 +26,21 @@ const MONTH_OPTIONS = [
   { value: 12, label: 'December' },
 ];
 
-const ROSTER_STATUS_OPTIONS = ['Draft', 'Published', 'Finalised', 'Archived'];
+const ROSTER_STATUS_OPTIONS = [
+  'Draft',
+  'Pending Pod Approval',
+  'Pending Ops Approval',
+  'Approved',
+  'Published',
+  'Finalised',
+  'Archived',
+];
 
 const ROSTER_STATUS_STYLES = {
   Draft: 'border-amber-200 bg-amber-50 text-amber-800',
+  'Pending Pod Approval': 'border-sky-200 bg-sky-50 text-sky-800',
+  'Pending Ops Approval': 'border-indigo-200 bg-indigo-50 text-indigo-800',
+  Approved: 'border-teal-200 bg-teal-50 text-teal-800',
   Published: 'border-emerald-200 bg-emerald-50 text-emerald-700',
   Finalised: 'border-blue-200 bg-blue-50 text-blue-700',
   Archived: 'border-slate-200 bg-slate-100 text-slate-700',
@@ -56,6 +68,7 @@ function RosterSelectorBar({
   onClearRoster,
   onRefresh,
   onOpenCreateRoster,
+  onOpenComparePlans = null,
 }) {
   const handleManualSubmit = (event) => {
     event.preventDefault();
@@ -80,15 +93,29 @@ function RosterSelectorBar({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenCreateRoster}
-          disabled={loadingEntries}
-          className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-4 text-sm font-semibold text-white shadow-xs transition hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Create Draft Roster</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onOpenComparePlans ? (
+            <button
+              type="button"
+              onClick={onOpenComparePlans}
+              disabled={loadingEntries || rosters.length === 0}
+              className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-indigo-200 bg-white px-4 text-sm font-semibold text-indigo-700 shadow-2xs transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <ArrowLeftRight className="h-4 w-4 text-indigo-600" />
+              <span>Compare Plans</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={onOpenCreateRoster}
+            disabled={loadingEntries}
+            className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-4 text-sm font-semibold text-white shadow-xs transition hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Create Draft Roster</span>
+          </button>
+        </div>
       </div>
 
       {/* Filter & Dropdown Row */}

@@ -2,27 +2,41 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowLeftRight,
   CalendarRange,
   CheckCircle2,
+  ClipboardCheck,
+  Copy,
+  Download,
+  FileSpreadsheet,
   History,
   Loader2,
   Lock,
   Plus,
+  Scale,
+  Send,
   ShieldCheck,
   Sparkles,
+  UserCheck,
   X,
 } from 'lucide-react';
 import AddRosterEntryModal from '../components/roster/AddRosterEntryModal';
+import AmendPublishedEntryModal from '../components/roster/AmendPublishedEntryModal';
+import BackupRecommendationsModal from '../components/roster/BackupRecommendationsModal';
 import CreateDraftRosterModal from '../components/roster/CreateDraftRosterModal';
 import DeleteRosterEntryDialog from '../components/roster/DeleteRosterEntryDialog';
 import EditRosterEntryModal from '../components/roster/EditRosterEntryModal';
 import MonthlyPreviewModal from '../components/roster/MonthlyPreviewModal';
+import PlanComparisonModal from '../components/roster/PlanComparisonModal';
+import RosterApprovalModal from '../components/roster/RosterApprovalModal';
 import RosterEntriesTable from '../components/roster/RosterEntriesTable';
 import RosterFiltersBar from '../components/roster/RosterFiltersBar';
 import RosterPagination from '../components/roster/RosterPagination';
 import RosterSelectorBar from '../components/roster/RosterSelectorBar';
 import RosterStatusTransitionDialog from '../components/roster/RosterStatusTransitionDialog';
+import WeeklyOffEquityModal from '../components/roster/WeeklyOffEquityModal';
 import {
+  exportRoster,
   getRosterEntries,
   listRosters,
   parseRosterApiError,
@@ -213,6 +227,14 @@ function RosterManagementPage({ initialRosterId = null }) {
   const [editingEntry, setEditingEntry] = useState(null);
   const [deletingEntry, setDeletingEntry] = useState(null);
   const [successBanner, setSuccessBanner] = useState(null);
+  const [exportBusyFormat, setExportBusyFormat] = useState(null);
+  const [exportError, setExportError] = useState(null);
+  const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
+  const [isCompareModalOpen, setIsCompareModalOpen] = useState(false);
+  const [isEquityModalOpen, setIsEquityModalOpen] = useState(false);
+  const [previewStrategyOverride, setPreviewStrategyOverride] = useState(null);
+  const [approvalModalAction, setApprovalModalAction] = useState(null);
+  const [amendingEntry, setAmendingEntry] = useState(null);
 
   const rosterListRequestIdRef = useRef(0);
   const requestIdRef = useRef(0);
@@ -629,6 +651,57 @@ function RosterManagementPage({ initialRosterId = null }) {
     );
   };
 
+  const handleExportRoster = async (format) => {
+    if (!rosterData || exportBusyFormat) {
+      return;
+    }
+    setExportError(null);
+    setExportBusyFormat(format);
+    try {
+      const filters = {
+        roster_date: committedQuery?.roster_date || undefined,
+        start_date: committedQuery?.start_date || undefined,
+        end_date: committedQuery?.end_date || undefined,
+        employee_id: committedQuery?.employee_id || undefined,
+        process_id: committedQuery?.process_id || undefined,
+        brand_id: committedQuery?.brand_id || undefined,
+        schedule_status: committedQuery?.schedule_status || undefined,
+      };
+      const result = await exportRoster(rosterData.roster_id, format, filters);
+      if (format === 'tsv') {
+        if (navigator?.clipboard?.writeText) {
+          await navigator.clipboard.writeText(result.text);
+        }
+        setSuccessBanner({
+          type: 'roster',
+          message: `Copied ${result.rowCount} roster row(s) as Google Sheets-ready TSV to your clipboard (paste into sheets.new, or import the CSV download).`,
+          roster_id: rosterData.roster_id,
+          month: rosterData.month,
+          year: rosterData.year,
+          version: rosterData.version,
+          roster_status: rosterData.roster_status,
+        });
+      } else {
+        setSuccessBanner({
+          type: 'roster',
+          message: `Downloaded ${result.filename} (${result.rowCount} ${result.rowCount === 1 ? 'row' : 'rows'}).`,
+          roster_id: rosterData.roster_id,
+          month: rosterData.month,
+          year: rosterData.year,
+          version: rosterData.version,
+          roster_status: rosterData.roster_status,
+        });
+      }
+    } catch (error) {
+      const parsed = parseRosterApiError(error);
+      if (!parsed.isCanceled) {
+        setExportError(parsed.message || 'Unable to export roster.');
+      }
+    } finally {
+      setExportBusyFormat(null);
+    }
+  };
+
   const handleFilterChange = (field, value) => {
     setFilterError(null);
     setDraftFilters((prev) => ({
@@ -739,6 +812,33 @@ function RosterManagementPage({ initialRosterId = null }) {
     committedQuery && checkHasAnyFilter(committedQuery)
   );
 
+  const handleApplyComparedStrategy = (strategyKey) => {
+    const strategyPresetMap = {
+      baseline_fairness: {
+        weeklyOffMode: 'strict_rules',
+        weeklyOffsPerWeek: 1,
+        usePreferences: false,
+      },
+      fair_rotating_offs: {
+        weeklyOffMode: 'fair_rotating',
+        weeklyOffsPerWeek: 1,
+        usePreferences: false,
+      },
+      preference_weighted: {
+        weeklyOffMode: 'fair_rotating',
+        weeklyOffsPerWeek: 1,
+        usePreferences: true,
+      },
+    };
+    const preset = strategyPresetMap[strategyKey];
+    if (!preset || !rosterData || rosterData.roster_status !== 'Draft' || rosterData.total_count !== 0) {
+      return;
+    }
+    setPreviewStrategyOverride(preset);
+    setIsCompareModalOpen(false);
+    setIsPreviewModalOpen(true);
+  };
+
   return (
     <div className="space-y-6">
       <RosterSelectorBar
@@ -777,6 +877,9 @@ function RosterManagementPage({ initialRosterId = null }) {
         onOpenCreateRoster={() => {
           setSuccessBanner(null);
           setIsCreateRosterOpen(true);
+        }}
+        onOpenComparePlans={() => {
+          setIsCompareModalOpen(true);
         }}
       />
 
@@ -851,6 +954,26 @@ function RosterManagementPage({ initialRosterId = null }) {
 
       {rosterData && (
         <>
+          {exportError && (
+            <section
+              role="alert"
+              className="flex items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                <p className="font-medium">{exportError}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportError(null)}
+                aria-label="Dismiss export error"
+                className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-rose-700 transition hover:bg-rose-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </section>
+          )}
+
           {successBanner && (
             <section
               role="status"
@@ -989,6 +1112,16 @@ function RosterManagementPage({ initialRosterId = null }) {
 
                   <button
                     type="button"
+                    onClick={() => setApprovalModalAction('submit')}
+                    disabled={loading}
+                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <Send className="h-3.5 w-3.5 text-sky-600" />
+                    <span>Submit Approval</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setTransitionTargetStatus('Published')}
                     disabled={loading}
                     className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
@@ -999,6 +1132,42 @@ function RosterManagementPage({ initialRosterId = null }) {
                 </>
               )}
 
+              {rosterData.roster_status === 'Pending Pod Approval' && (
+                <button
+                  type="button"
+                  onClick={() => setApprovalModalAction('pod')}
+                  disabled={loading}
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg bg-gradient-to-r from-sky-600 to-blue-600 px-3.5 text-xs font-semibold text-white shadow-2xs transition hover:from-sky-700 hover:to-blue-700 disabled:opacity-60"
+                >
+                  <ClipboardCheck className="h-4 w-4" />
+                  <span>Pod Lead Review</span>
+                </button>
+              )}
+
+              {rosterData.roster_status === 'Pending Ops Approval' && (
+                <button
+                  type="button"
+                  onClick={() => setApprovalModalAction('ops')}
+                  disabled={loading}
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-blue-600 px-3.5 text-xs font-semibold text-white shadow-2xs transition hover:from-indigo-700 hover:to-blue-700 disabled:opacity-60"
+                >
+                  <ClipboardCheck className="h-4 w-4" />
+                  <span>Ops Manager Review</span>
+                </button>
+              )}
+
+              {rosterData.roster_status === 'Approved' && (
+                <button
+                  type="button"
+                  onClick={() => setTransitionTargetStatus('Published')}
+                  disabled={loading}
+                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
+                >
+                  <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                  <span>Publish Approved Roster</span>
+                </button>
+              )}
+
               <Link
                 to={`/audit-history?roster_id=${rosterData.roster_id}`}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
@@ -1006,6 +1175,81 @@ function RosterManagementPage({ initialRosterId = null }) {
                 <History className="h-4 w-4 text-slate-500" />
                 <span>Audit Log</span>
               </Link>
+
+              <button
+                type="button"
+                onClick={() => setIsBackupModalOpen(true)}
+                disabled={loading}
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 text-xs font-semibold text-blue-700 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <UserCheck className="h-3.5 w-3.5 text-blue-600" />
+                <span>Find Backups</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsCompareModalOpen(true)}
+                disabled={loading}
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5 text-indigo-600" />
+                <span>Compare Plans</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsEquityModalOpen(true)}
+                disabled={loading}
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-200 bg-white px-3 text-xs font-semibold text-cyan-800 transition hover:bg-cyan-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Scale className="h-3.5 w-3.5 text-cyan-600" />
+                <span>Equity Report</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleExportRoster('csv')}
+                disabled={loading || Boolean(exportBusyFormat)}
+                title="Download CSV (also compatible with Google Sheets File -> Import)"
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {exportBusyFormat === 'csv' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 text-sky-600" />
+                )}
+                <span>CSV</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleExportRoster('xlsx')}
+                disabled={loading || Boolean(exportBusyFormat)}
+                title="Download multi-sheet Excel (.xlsx) workbook with Entries, Process Summary, and Daily Coverage"
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {exportBusyFormat === 'xlsx' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                ) : (
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+                )}
+                <span>Excel (.xlsx)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleExportRoster('tsv')}
+                disabled={loading || Boolean(exportBusyFormat)}
+                title="Copy tab-separated rows for instant paste into Google Sheets"
+                className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-teal-200 bg-white px-3 text-xs font-semibold text-teal-700 transition hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {exportBusyFormat === 'tsv' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5 text-teal-600" />
+                )}
+                <span>Copy Google Sheets</span>
+              </button>
 
               {rosterData.roster_status === 'Published' && (
                 <button
@@ -1028,6 +1272,10 @@ function RosterManagementPage({ initialRosterId = null }) {
             onClearFilters={handleClearFilters}
             onEditEntry={handleOpenEditModal}
             onDeleteEntry={handleOpenDeleteModal}
+            onAmendEntry={(entry) => {
+              setSuccessBanner(null);
+              setAmendingEntry(entry);
+            }}
           />
 
           <RosterPagination
@@ -1044,9 +1292,84 @@ function RosterManagementPage({ initialRosterId = null }) {
 
       {isPreviewModalOpen && rosterData && rosterData.roster_status === 'Draft' && (
         <MonthlyPreviewModal
+          key={`${rosterData.roster_id}-${previewStrategyOverride ? `${previewStrategyOverride.weeklyOffMode}-${previewStrategyOverride.usePreferences}` : 'default'}`}
           roster={rosterData}
-          onClose={() => setIsPreviewModalOpen(false)}
-          onGenerated={handleRosterGenerated}
+          initialStrategy={previewStrategyOverride}
+          onClose={() => {
+            setIsPreviewModalOpen(false);
+            setPreviewStrategyOverride(null);
+          }}
+          onGenerated={(result) => {
+            setPreviewStrategyOverride(null);
+            handleRosterGenerated(result);
+          }}
+        />
+      )}
+
+      {isBackupModalOpen && rosterData && (
+        <BackupRecommendationsModal
+          roster={rosterData}
+          initialDate={committedQuery?.roster_date || ''}
+          initialProcessId={committedQuery?.process_id || ''}
+          onAssigned={(createdEntry) => {
+            setIsBackupModalOpen(false);
+            handleEntryCreated(createdEntry);
+          }}
+          onClose={() => setIsBackupModalOpen(false)}
+        />
+      )}
+
+      {isEquityModalOpen && rosterData && (
+        <WeeklyOffEquityModal
+          roster={rosterData}
+          onClose={() => setIsEquityModalOpen(false)}
+        />
+      )}
+
+      {isCompareModalOpen && (
+        <PlanComparisonModal
+          rosters={availableRosters}
+          currentRosterId={rosterData?.roster_id ?? null}
+          canApplyStrategy={Boolean(
+            rosterData &&
+              rosterData.roster_status === 'Draft' &&
+              rosterData.total_count === 0
+          )}
+          onSelectStrategy={handleApplyComparedStrategy}
+          onClose={() => setIsCompareModalOpen(false)}
+        />
+      )}
+
+      {approvalModalAction && rosterData && (
+        <RosterApprovalModal
+          roster={rosterData}
+          actionType={approvalModalAction}
+          onClose={() => setApprovalModalAction(null)}
+          onSuccess={(updated) => {
+            setApprovalModalAction(null);
+            handleStatusTransitionSuccess(updated);
+          }}
+        />
+      )}
+
+      {amendingEntry && rosterData && rosterData.roster_status === 'Published' && (
+        <AmendPublishedEntryModal
+          roster={rosterData}
+          entry={amendingEntry}
+          onClose={() => setAmendingEntry(null)}
+          onSuccess={(amended) => {
+            setAmendingEntry(null);
+            setSuccessBanner({
+              type: 'entry',
+              message: amended.message || 'Published entry amended and notification logged.',
+              entry_id: amended.entry_id,
+              roster_date: amended.roster_date,
+              employee_id: amended.employee_id,
+              assignment_id: amended.assignment_id,
+              schedule_status: amended.schedule_status,
+            });
+            handleRefresh();
+          }}
         />
       )}
 

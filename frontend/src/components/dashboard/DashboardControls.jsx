@@ -4,6 +4,9 @@ import { formatRosterMonthName } from '../../utils/rosterUtils';
 
 const ROSTER_STATUS_STYLES = {
   Draft: 'border-amber-200 bg-amber-50 text-amber-800',
+  'Pending Pod Approval': 'border-sky-200 bg-sky-50 text-sky-800',
+  'Pending Ops Approval': 'border-indigo-200 bg-indigo-50 text-indigo-800',
+  Approved: 'border-teal-200 bg-teal-50 text-teal-800',
   Published: 'border-emerald-200 bg-emerald-50 text-emerald-700',
   Finalised: 'border-blue-200 bg-blue-50 text-blue-700',
   Archived: 'border-slate-200 bg-slate-100 text-slate-700',

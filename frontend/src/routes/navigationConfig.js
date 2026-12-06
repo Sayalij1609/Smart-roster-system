@@ -9,6 +9,7 @@ import {
   ClipboardList,
   Database,
   GitBranch,
+  HeartHandshake,
   History,
   Layers,
   LayoutDashboard,
@@ -112,6 +113,17 @@ export const NAVIGATION_SECTIONS = [
             description:
               'Configure recurring Available vs Weekly Off rules across weekdays.',
             icon: CalendarClock,
+          },
+          {
+            id: 'emp-preferences',
+            to: '/employees?tab=preferences',
+            pathname: '/employees',
+            tab: 'preferences',
+            label: 'Preferences',
+            title: 'Scheduling Preferences',
+            description:
+              'Set preferred processes, rest days, and consecutive streak targets.',
+            icon: HeartHandshake,
           },
           {
             id: 'emp-leaves',

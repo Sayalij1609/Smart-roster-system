@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from app.database import engine
+from app.services.extended_schema import ensure_extended_schema
 from app.routes.master_data_routes import (
     assignments_router,
     brands_router,
@@ -19,6 +20,14 @@ from app.routes.operational_setup_routes import (
     leaves_router,
     process_rules_router,
     public_holidays_router,
+)
+from app.routes.enhancements_routes import (
+    enhancements_employee_prefs_router,
+    enhancements_notifications_router,
+    enhancements_operational_router,
+    enhancements_preferences_router,
+    enhancements_roster_router,
+    enhancements_rosters_router,
 )
 from app.routes.roster_routes import router as roster_router, rosters_router
 
@@ -44,6 +53,11 @@ app = FastAPI(
     title="Smart Roster Management System"
 )
 
+try:
+    ensure_extended_schema(engine)
+except Exception:  # noqa: BLE001
+    pass
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_get_cors_origins(),
@@ -52,6 +66,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(enhancements_roster_router)
+app.include_router(enhancements_rosters_router)
+app.include_router(enhancements_operational_router)
+app.include_router(enhancements_preferences_router)
+app.include_router(enhancements_employee_prefs_router)
+app.include_router(enhancements_notifications_router)
 app.include_router(roster_router)
 app.include_router(rosters_router)
 app.include_router(employees_router)

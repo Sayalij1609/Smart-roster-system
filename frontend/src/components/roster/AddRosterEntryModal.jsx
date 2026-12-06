@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   createRosterEntry,
+  getBackupRecommendations,
   getEligibleEmployees,
   parseRosterApiError,
 } from '../../services/rosterService';
@@ -67,6 +68,7 @@ function AddRosterEntryModal({ roster, initialDate = '', onClose, onSuccess }) {
   const [checkingEligibility, setCheckingEligibility] = useState(false);
   const [eligibilityError, setEligibilityError] = useState(null);
   const [eligibilityResult, setEligibilityResult] = useState(null);
+  const [backupRankByEmployeeId, setBackupRankByEmployeeId] = useState({});
 
   const isSubmittingRef = useRef(false);
   const submitControllerRef = useRef(null);
@@ -140,14 +142,29 @@ function AddRosterEntryModal({ roster, initialDate = '', onClose, onSuccess }) {
     setCheckingEligibility(true);
 
     try {
-      const data = await getEligibleEmployees(
-        {
-          process_id: processCheck.value,
-          roster_date: dateCheck.value,
-          roster_id: roster.roster_id,
-        },
-        { signal: controller.signal }
-      );
+      const [eligSettlement, backupSettlement] = await Promise.allSettled([
+        getEligibleEmployees(
+          {
+            process_id: processCheck.value,
+            roster_date: dateCheck.value,
+            roster_id: roster.roster_id,
+          },
+          { signal: controller.signal }
+        ),
+        getBackupRecommendations(
+          {
+            process_id: processCheck.value,
+            roster_date: dateCheck.value,
+            roster_id: roster.roster_id,
+            limit: 25,
+          },
+          { signal: controller.signal }
+        ),
+      ]);
+
+      if (eligSettlement.status === 'rejected') {
+        throw eligSettlement.reason;
+      }
 
       if (
         controller.signal.aborted ||
@@ -156,7 +173,18 @@ function AddRosterEntryModal({ roster, initialDate = '', onClose, onSuccess }) {
         return;
       }
 
-      setEligibilityResult(data);
+      const rankMap = {};
+      if (
+        backupSettlement.status === 'fulfilled' &&
+        Array.isArray(backupSettlement.value?.eligible_backups)
+      ) {
+        for (const item of backupSettlement.value.eligible_backups) {
+          rankMap[item.employee_id] = item;
+        }
+      }
+
+      setBackupRankByEmployeeId(rankMap);
+      setEligibilityResult(eligSettlement.value);
     } catch (error) {
       if (
         controller.signal.aborted ||
@@ -172,6 +200,7 @@ function AddRosterEntryModal({ roster, initialDate = '', onClose, onSuccess }) {
       }
       setEligibilityError(parsed.message);
       setEligibilityResult(null);
+      setBackupRankByEmployeeId({});
     } finally {
       if (
         !controller.signal.aborted &&
@@ -514,7 +543,7 @@ function AddRosterEntryModal({ roster, initialDate = '', onClose, onSuccess }) {
                       <span>
                         {checkingEligibility
                           ? 'Checking...'
-                          : 'Check Eligibility'}
+                          : 'Check Eligibility & Backups'}
                       </span>
                     </button>
                   </div>
@@ -575,63 +604,83 @@ function AddRosterEntryModal({ roster, initialDate = '', onClose, onSuccess }) {
                                 <th className="px-3 py-2">Emp ID</th>
                                 <th className="px-3 py-2">Code</th>
                                 <th className="px-3 py-2">Full Name</th>
+                                <th className="px-3 py-2">Backup Rank</th>
                                 <th className="px-3 py-2">Assignment ID</th>
                                 <th className="px-3 py-2 text-right">Select</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 bg-white">
-                              {eligibilityResult.eligible_employees.map((emp) => {
-                                const isSelected =
-                                  String(employeeId).trim() ===
-                                    String(emp.employee_id) &&
-                                  String(assignmentId).trim() ===
-                                    String(emp.assignment_id);
+                              {[...eligibilityResult.eligible_employees]
+                                .sort((a, b) => {
+                                  const rankA = backupRankByEmployeeId[a.employee_id]?.fairness_rank ?? 9999;
+                                  const rankB = backupRankByEmployeeId[b.employee_id]?.fairness_rank ?? 9999;
+                                  return rankA - rankB;
+                                })
+                                .map((emp) => {
+                                  const isSelected =
+                                    String(employeeId).trim() ===
+                                      String(emp.employee_id) &&
+                                    String(assignmentId).trim() ===
+                                      String(emp.assignment_id);
+                                  const backupInfo = backupRankByEmployeeId[emp.employee_id];
 
-                                return (
-                                  <tr
-                                    key={`${emp.employee_id}-${emp.assignment_id}`}
-                                    className={
-                                      isSelected
-                                        ? 'bg-blue-50/70'
-                                        : 'hover:bg-slate-50'
-                                    }
-                                  >
-                                    <td className="px-3 py-2 font-medium text-slate-800 tabular-nums">
-                                      #{emp.employee_id}
-                                    </td>
-                                    <td className="px-3 py-2 text-slate-700">
-                                      {emp.employee_code}
-                                    </td>
-                                    <td className="px-3 py-2 font-medium text-slate-900">
-                                      {emp.full_name}
-                                    </td>
-                                    <td className="px-3 py-2 font-medium text-slate-800 tabular-nums">
-                                      #{emp.assignment_id}
-                                    </td>
-                                    <td className="px-3 py-2 text-right">
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleSelectEligibleEmployee(emp)
-                                        }
-                                        disabled={submitting}
-                                        className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                                          isSelected
-                                            ? 'bg-blue-600 text-white'
-                                            : 'border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
-                                        }`}
-                                      >
-                                        {isSelected && (
-                                          <Check className="h-3 w-3" />
+                                  return (
+                                    <tr
+                                      key={`${emp.employee_id}-${emp.assignment_id}`}
+                                      className={
+                                        isSelected
+                                          ? 'bg-blue-50/70'
+                                          : 'hover:bg-slate-50'
+                                      }
+                                    >
+                                      <td className="px-3 py-2 font-medium text-slate-800 tabular-nums">
+                                        #{emp.employee_id}
+                                      </td>
+                                      <td className="px-3 py-2 text-slate-700">
+                                        {emp.employee_code}
+                                      </td>
+                                      <td className="px-3 py-2 font-medium text-slate-900">
+                                        {emp.full_name}
+                                      </td>
+                                      <td className="px-3 py-2">
+                                        {backupInfo ? (
+                                          <span
+                                            title={(backupInfo.match_reasons || []).join(' · ')}
+                                            className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 tabular-nums"
+                                          >
+                                            #{backupInfo.fairness_rank} · {backupInfo.suitability_score}/100
+                                          </span>
+                                        ) : (
+                                          <span className="text-[11px] text-slate-400">Eligible</span>
                                         )}
-                                        <span>
-                                          {isSelected ? 'Selected' : 'Select'}
-                                        </span>
-                                      </button>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
+                                      </td>
+                                      <td className="px-3 py-2 font-medium text-slate-800 tabular-nums">
+                                        #{emp.assignment_id}
+                                      </td>
+                                      <td className="px-3 py-2 text-right">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleSelectEligibleEmployee(emp)
+                                          }
+                                          disabled={submitting}
+                                          className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                                            isSelected
+                                              ? 'bg-blue-600 text-white'
+                                              : 'border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
+                                          }`}
+                                        >
+                                          {isSelected && (
+                                            <Check className="h-3 w-3" />
+                                          )}
+                                          <span>
+                                            {isSelected ? 'Selected' : 'Select'}
+                                          </span>
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
                             </tbody>
                           </table>
                         </div>

@@ -5,6 +5,7 @@ import {
   Info,
   Loader2,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import RosterValidationTargetBar from '../components/validation/RosterValidationTargetBar';
 import ValidationConfirmDialog from '../components/validation/ValidationConfirmDialog';
@@ -12,6 +13,7 @@ import ValidationResultPanel from '../components/validation/ValidationResultPane
 import ValidationTriggerPanel from '../components/validation/ValidationTriggerPanel';
 import { useMasterListQuery } from '../hooks/useMasterListQuery';
 import {
+  getAiStatus,
   getRosterEntries,
   listRosters,
   parseRosterApiError,
@@ -80,10 +82,29 @@ function RosterValidationPage({ initialRosterId = null }) {
   const [validating, setValidating] = useState(false);
   const [sessionRuns, setSessionRuns] = useState([]);
   const [selectedRunId, setSelectedRunId] = useState(null);
+  const [aiStatus, setAiStatus] = useState(null);
 
   const lookupRequestIdRef = useRef(0);
   const isValidatingRef = useRef(false);
   const validateControllerRef = useRef(null);
+
+  useEffect(() => {
+    let ignore = false;
+    const controller = new AbortController();
+    getAiStatus({ signal: controller.signal })
+      .then((res) => {
+        if (!ignore) {
+          setAiStatus(res);
+        }
+      })
+      .catch(() => {
+        // Non-critical diagnostic indicator; keep UI usable if status fetch fails
+      });
+    return () => {
+      ignore = true;
+      controller.abort();
+    };
+  }, []);
 
   const queryKey = committedTarget ? JSON.stringify(committedTarget) : null;
   const loadingTarget = Boolean(queryKey && fetchResult.queryKey !== queryKey);
@@ -374,6 +395,40 @@ function RosterValidationPage({ initialRosterId = null }) {
 
   return (
     <div className="space-y-6">
+      {aiStatus ? (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${
+            aiStatus.ai_configured
+              ? 'border-indigo-200 bg-gradient-to-r from-indigo-50/80 via-blue-50/70 to-sky-50/80 text-indigo-900'
+              : 'border-slate-200 bg-slate-50/90 text-slate-700'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-medium">
+            <Sparkles
+              className={`h-4 w-4 shrink-0 ${
+                aiStatus.ai_configured ? 'text-indigo-600' : 'text-slate-500'
+              }`}
+            />
+            <span>
+              {aiStatus.provider === 'groq'
+                ? `Conflict Advisor AI: Groq (${aiStatus.model})`
+                : aiStatus.provider === 'gemini'
+                  ? `Conflict Advisor AI: Gemini (${aiStatus.model})`
+                  : 'Conflict Advisor: Offline Rule Engine (configure GROQ_API_KEY in backend/.env to enable Groq narrative AI)'}
+            </span>
+          </div>
+          <span
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
+              aiStatus.ai_configured
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                : 'border-slate-200 bg-white text-slate-600'
+            }`}
+          >
+            {aiStatus.ai_configured ? `${aiStatus.provider} active` : 'rule_engine'}
+          </span>
+        </div>
+      ) : null}
+
       <RosterValidationTargetBar
         rosters={rostersQuery.data?.rosters || []}
         loadingRosters={rostersQuery.loading}

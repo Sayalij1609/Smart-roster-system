@@ -1,74 +1,227 @@
-import { ArrowRight, CalendarCheck2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, Info } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { APP_TITLE, NAVIGATION_ITEMS } from '../routes/navigationConfig';
+import DailyStaffingTable from '../components/dashboard/DailyStaffingTable';
+import DashboardControls from '../components/dashboard/DashboardControls';
+import DashboardStateBanner from '../components/dashboard/DashboardStateBanner';
+import DashboardSummaryCards from '../components/dashboard/DashboardSummaryCards';
+import ProcessBreakdownTable from '../components/dashboard/ProcessBreakdownTable';
+import {
+  getRosterSummary,
+  listRosters,
+  parseRosterApiError,
+} from '../services/rosterService';
 
 function DashboardPage() {
-  const moduleLinks = NAVIGATION_ITEMS.filter((item) => item.path !== '/');
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [selectedRosterId, setSelectedRosterId] = useState(null);
+
+  const [rostersResult, setRostersResult] = useState({
+    listKey: null,
+    rosters: [],
+    errorInfo: null,
+  });
+
+  const [summaryResult, setSummaryResult] = useState({
+    summaryKey: null,
+    summary: null,
+    errorInfo: null,
+  });
+
+  const listRequestIdRef = useRef(0);
+  const summaryRequestIdRef = useRef(0);
+
+  const listKey = String(refreshTick);
+  const loadingRosters = rostersResult.listKey !== listKey;
+  const availableRosters = rostersResult.rosters;
+  const rostersError =
+    rostersResult.listKey === listKey ? rostersResult.errorInfo : null;
+
+  const effectiveRosterId =
+    availableRosters.find((item) => item.roster_id === selectedRosterId)
+      ?.roster_id ??
+    availableRosters[0]?.roster_id ??
+    null;
+
+  const selectedRosterMeta =
+    availableRosters.find((item) => item.roster_id === effectiveRosterId) ??
+    null;
+
+  const summaryKey =
+    effectiveRosterId !== null ? `${effectiveRosterId}-${refreshTick}` : null;
+  const loadingSummary = Boolean(
+    summaryKey && summaryResult.summaryKey !== summaryKey
+  );
+  const summary =
+    summaryKey && summaryResult.summaryKey === summaryKey
+      ? summaryResult.summary
+      : null;
+  const summaryError =
+    summaryKey && summaryResult.summaryKey === summaryKey
+      ? summaryResult.errorInfo
+      : null;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const currentReqId = listRequestIdRef.current + 1;
+    listRequestIdRef.current = currentReqId;
+
+    listRosters({ page: 1, page_size: 200 }, { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted || listRequestIdRef.current !== currentReqId) {
+          return;
+        }
+        setRostersResult({
+          listKey,
+          rosters: data.rosters || [],
+          errorInfo: null,
+        });
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || listRequestIdRef.current !== currentReqId) {
+          return;
+        }
+        const parsed = parseRosterApiError(error);
+        if (parsed.isCanceled) {
+          return;
+        }
+        setRostersResult({
+          listKey,
+          rosters: [],
+          errorInfo: parsed,
+        });
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [listKey]);
+
+  useEffect(() => {
+    if (!effectiveRosterId || !summaryKey) {
+      summaryRequestIdRef.current += 1;
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const currentReqId = summaryRequestIdRef.current + 1;
+    summaryRequestIdRef.current = currentReqId;
+
+    getRosterSummary(effectiveRosterId, { signal: controller.signal })
+      .then((data) => {
+        if (
+          controller.signal.aborted ||
+          summaryRequestIdRef.current !== currentReqId
+        ) {
+          return;
+        }
+        setSummaryResult({
+          summaryKey,
+          summary: data,
+          errorInfo: null,
+        });
+      })
+      .catch((error) => {
+        if (
+          controller.signal.aborted ||
+          summaryRequestIdRef.current !== currentReqId
+        ) {
+          return;
+        }
+        const parsed = parseRosterApiError(error);
+        if (parsed.isCanceled) {
+          return;
+        }
+        setSummaryResult({
+          summaryKey,
+          summary: null,
+          errorInfo: parsed,
+        });
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [effectiveRosterId, summaryKey]);
+
+  const handleRefresh = () => {
+    setRefreshTick((prev) => prev + 1);
+  };
+
+  const combinedLoading = loadingRosters || loadingSummary;
+  const combinedError = rostersError || summaryError;
+  const emptyNoRosters =
+    !combinedLoading && !combinedError && availableRosters.length === 0;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
-      {/* Welcome card */}
-      <section className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div className="max-w-3xl space-y-2.5">
-            <span className="inline-flex items-center gap-2 rounded-full border border-fuchsia-200 bg-fuchsia-50 px-3 py-1 text-xs font-semibold text-fuchsia-800">
-              <CalendarCheck2 className="h-3.5 w-3.5 text-fuchsia-700" aria-hidden="true" />
-              Frontend Phase 1 Shell
-            </span>
+    <div className="space-y-6">
+      <DashboardControls
+        rosters={availableRosters}
+        loadingRosters={loadingRosters}
+        selectedRosterId={effectiveRosterId}
+        selectedRosterMeta={selectedRosterMeta}
+        onRosterSelect={setSelectedRosterId}
+        onRefresh={handleRefresh}
+        loading={combinedLoading}
+      />
 
-            <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
-              Welcome to {APP_TITLE}
-            </h2>
+      <DashboardStateBanner
+        loading={combinedLoading && !summary}
+        emptyNoRosters={emptyNoRosters}
+        errorInfo={combinedError}
+        onRetry={handleRefresh}
+      />
 
-            <p className="text-sm leading-relaxed text-slate-600 sm:text-base">
-              Use the navigation menu to move between system modules. This Phase 1
-              foundation establishes the responsive admin workspace, client-side routing,
-              and API configuration for upcoming feature integrations.
-            </p>
-          </div>
-        </div>
-      </section>
+      {summary && !combinedError && (
+        <>
+          <DashboardSummaryCards summary={summary} />
 
-      {/* Module directory (pure navigation only — no fabricated metrics) */}
-      <section aria-label="Available modules" className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-semibold tracking-wide text-slate-700 uppercase">
-            Workspace Modules
-          </h3>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {moduleLinks.map((item) => {
-            const Icon = item.icon;
-            return (
+          {Number(summary.total_entries ?? 0) === 0 && (
+            <section className="flex flex-col gap-3 rounded-xl border border-blue-200 bg-gradient-to-r from-white to-sky-50/50 p-4 text-sm text-slate-700 shadow-2xs sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3">
+                <Info
+                  className="mt-0.5 h-4 w-4 shrink-0 text-blue-600"
+                  aria-hidden="true"
+                />
+                <p>
+                  Roster #{summary.roster_id} ({summary.roster_status}) currently
+                  contains <strong>0 saved entries</strong> in{' '}
+                  <code className="font-mono text-xs text-blue-800">roster_entries</code>. Assigned
+                  staff counts reflect actual saved entries (0) until shifts are
+                  added in Roster Management.
+                </p>
+              </div>
               <Link
-                key={item.path}
-                to={item.path}
-                className="group flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 transition-colors hover:border-fuchsia-300 hover:bg-fuchsia-50/30"
+                to={`/roster-management?roster_id=${summary.roster_id}`}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100"
               >
-                <div className="space-y-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700">
-                    <Icon className="h-5 w-5" aria-hidden="true" />
-                  </div>
-                  <div className="space-y-1">
-                    <h4 className="text-base font-semibold text-slate-900 group-hover:text-fuchsia-800">
-                      {item.label}
-                    </h4>
-                    <p className="text-sm leading-relaxed text-slate-600">
-                      {item.description}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="mt-4 flex items-center gap-1.5 text-xs font-semibold text-fuchsia-700">
-                  <span>Open module</span>
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </div>
+                <span>Open Roster Management</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
               </Link>
-            );
-          })}
-        </div>
-      </section>
+            </section>
+          )}
+
+          {Number(summary.total_operational_days ?? 0) === 0 && (
+            <section className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/40 p-4 text-sm text-slate-700 shadow-2xs">
+              <Info
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                aria-hidden="true"
+              />
+              <p>
+                No operational processes are scheduled for this month in active
+                process rules, so required and assigned counts are zero.
+              </p>
+            </section>
+          )}
+
+          <ProcessBreakdownTable processBreakdown={summary.process_breakdown} />
+
+          <DailyStaffingTable
+            key={`${summary.roster_id}-${summary.month}-${summary.year}-${summary.total_entries}`}
+            dailyRosters={summary.daily_rosters}
+          />
+        </>
+      )}
     </div>
   );
 }

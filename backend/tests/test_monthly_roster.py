@@ -22,23 +22,36 @@ from app.services.roster_service import (  # noqa: E402
     RosterAlreadyPopulatedError,
     RosterNotFoundError,
     allocate_employees_for_date,
+    commit_generated_monthly_roster,
     generate_monthly_roster,
 )
 
 
-def _asgi_get(path: str, query_string: str = "") -> tuple[int, dict]:
+def _asgi_request(
+    method: str,
+    path: str,
+    query_string: str = "",
+    payload: dict | None = None,
+) -> tuple[int, dict]:
     """Invoke the FastAPI ASGI app in-process without requiring httpx."""
+    raw_body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    headers = (
+        [(b"content-type", b"application/json")]
+        if payload is not None
+        else []
+    )
+
     async def _call() -> tuple[int, dict]:
         scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
             "http_version": "1.1",
-            "method": "GET",
+            "method": method,
             "scheme": "http",
             "path": path,
             "raw_path": path.encode("ascii"),
             "query_string": query_string.encode("ascii"),
-            "headers": [],
+            "headers": headers,
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
         }
@@ -49,7 +62,7 @@ def _asgi_get(path: str, query_string: str = "") -> tuple[int, dict]:
             nonlocal sent
             if not sent:
                 sent = True
-                return {"type": "http.request", "body": b"", "more_body": False}
+                return {"type": "http.request", "body": raw_body, "more_body": False}
             return {"type": "http.disconnect"}
 
         async def send(message: dict) -> None:
@@ -61,6 +74,18 @@ def _asgi_get(path: str, query_string: str = "") -> tuple[int, dict]:
         return status, json.loads(body.decode("utf-8"))
 
     return asyncio.run(_call())
+
+
+def _asgi_get(path: str, query_string: str = "") -> tuple[int, dict]:
+    return _asgi_request("GET", path, query_string=query_string)
+
+
+def _asgi_post(
+    path: str,
+    payload: dict | None = None,
+    query_string: str = "",
+) -> tuple[int, dict]:
+    return _asgi_request("POST", path, query_string=query_string, payload=payload)
 
 
 class MonthlyRosterModuleTests(unittest.TestCase):
@@ -822,6 +847,114 @@ class MonthlyRosterModuleTests(unittest.TestCase):
         )
         self.assertEqual(sat_without_hist["allocations"][0]["assigned_employees"][0]["employee_id"], e2)
         self.assertEqual(sat_with_hist["allocations"][0]["assigned_employees"][0]["employee_id"], e3)
+
+    def test_commit_generated_monthly_roster_persists_entries_and_audit(self) -> None:
+        draft_id = self._create_roster(month=1, year=2027, status="Draft")
+        proc = self._create_process(
+            "PGENCOMMIT",
+            "Commit Generation Process",
+            weekday_staff={1: (True, 1), 2: (True, 1), 3: (True, 1), 4: (True, 1), 5: (True, 1)},
+        )
+        e1 = self._create_employee("EGENC1", "Gen One", available_days=[1, 2, 3, 4, 5])
+        e2 = self._create_employee("EGENC2", "Gen Two", available_days=[1, 2, 3, 4, 5])
+        self._assign(e1, proc)
+        self._assign(e2, proc)
+
+        # Backdate generated_at to verify generate updates rosters.generated_at
+        self.db.execute(
+            text("UPDATE rosters SET generated_at = TIMESTAMP '2020-01-01 00:00:00' WHERE roster_id = :rid"),
+            {"rid": draft_id},
+        )
+        self.db.flush()
+
+        app.dependency_overrides[get_db] = lambda: self.db
+        status_code, body = _asgi_post(
+            f"/api/rosters/{draft_id}/generate",
+            payload={
+                "shift_start": "09:00",
+                "shift_end": "18:00",
+                "changed_by": "ops_generator",
+            },
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(body["roster_id"], draft_id)
+        self.assertEqual(body["created_entries_count"], 21)
+        self.assertEqual(body["entry_count"], 21)
+        self.assertEqual(body["total_assigned_staff"], 21)
+        self.assertEqual(body["total_shortage"], 0)
+        self.assertTrue(body["is_fully_staffed"])
+        self.assertEqual(body["shift_start"], "09:00:00")
+        self.assertEqual(body["shift_end"], "18:00:00")
+        self.assertEqual(body["changed_by"], "ops_generator")
+        self.assertGreater(body["generated_at"], "2020-01-01T00:00:00")
+
+        # Verify persisted roster_entries rows have is_manual_change = FALSE and Working status
+        saved_entries = (
+            self.db.execute(
+                text(
+                    "SELECT entry_id, employee_id, assignment_id, roster_date, "
+                    "schedule_status, shift_start, shift_end, is_manual_change "
+                    "FROM roster_entries WHERE roster_id = :rid ORDER BY roster_date ASC"
+                ),
+                {"rid": draft_id},
+            )
+            .mappings()
+            .all()
+        )
+        self.assertEqual(len(saved_entries), 21)
+        for row in saved_entries:
+            self.assertEqual(row["schedule_status"], "Working")
+            self.assertFalse(row["is_manual_change"])
+            self.assertEqual(row["shift_start"].isoformat(), "09:00:00")
+            self.assertEqual(row["shift_end"].isoformat(), "18:00:00")
+
+        # Verify atomic CREATE audit snapshots in roster_entry_audit
+        audit_rows = (
+            self.db.execute(
+                text(
+                    "SELECT entry_id, change_action, old_values, new_values, changed_by "
+                    "FROM roster_entry_audit WHERE roster_id = :rid"
+                ),
+                {"rid": draft_id},
+            )
+            .mappings()
+            .all()
+        )
+        self.assertEqual(len(audit_rows), 21)
+        for arow in audit_rows:
+            self.assertEqual(arow["change_action"], "CREATE")
+            self.assertIsNone(arow["old_values"])
+            self.assertFalse(arow["new_values"]["is_manual_change"])
+            self.assertEqual(arow["changed_by"], "ops_generator")
+
+        # Re-generating on the now-populated Draft roster must return 409 Conflict
+        dup_status, _ = _asgi_post(f"/api/rosters/{draft_id}/generate")
+        self.assertEqual(dup_status, 409)
+
+    def test_commit_generated_monthly_roster_error_guards_and_empty_case(self) -> None:
+        app.dependency_overrides[get_db] = lambda: self.db
+
+        # 404 on unknown roster
+        s404, _ = _asgi_post("/api/rosters/9999999/generate")
+        self.assertEqual(s404, 404)
+
+        # 400 on Published roster
+        pub_id = self._create_roster(month=2, year=2027, status="Published")
+        s400, _ = _asgi_post(f"/api/rosters/{pub_id}/generate")
+        self.assertEqual(s400, 400)
+
+        # 422 on invalid shift window
+        empty_draft = self._create_roster(month=3, year=2027, status="Draft")
+        s422, _ = _asgi_post(
+            f"/api/rosters/{empty_draft}/generate",
+            payload={"shift_start": "18:00", "shift_end": "09:00"},
+        )
+        self.assertEqual(s422, 422)
+
+        # Service-level check + empty draft with 0 operational processes -> 0 created entries cleanly
+        res = commit_generated_monthly_roster(self.db, roster_id=empty_draft)
+        self.assertEqual(res["created_entries_count"], 0)
+        self.assertEqual(res["entry_count"], 0)
 
 
 if __name__ == "__main__":

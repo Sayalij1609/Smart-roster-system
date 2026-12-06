@@ -1,26 +1,35 @@
 from datetime import date, time
 import logging
-from typing import Literal
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.services.roster_service import (
     DraftRosterRequiredError,
+    DuplicateDraftRosterError,
     DuplicateRosterEntryError,
+    InvalidRosterStatusTransitionError,
     ProcessNotFoundError,
     RosterAlreadyPopulatedError,
     RosterEntryNotFoundError,
     RosterEntryReferencedByConflictError,
     RosterNotFoundError,
+    commit_generated_monthly_roster,
+    create_roster,
     create_roster_entry,
     delete_roster_entry,
+    finalise_roster,
     generate_monthly_roster,
     get_eligible_employees,
     get_required_staff,
     get_roster_entries,
+    get_roster_summary,
+    list_roster_audit_history,
+    list_rosters,
+    publish_roster,
     update_roster_entry,
     validate_daily_roster,
     validate_monthly_roster,
@@ -31,6 +40,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/roster",
     tags=["Roster Eligibility"],
+)
+
+rosters_router = APIRouter(
+    prefix="/api/rosters",
+    tags=["Rosters Lifecycle & Summary"],
 )
 
 
@@ -794,4 +808,410 @@ def list_roster_entries(
         raise HTTPException(
             status_code=500,
             detail="Internal server error while retrieving roster entries.",
+        ) from exc
+
+
+# =============================================================================
+# Phase 5: Roster Lifecycle & Dashboard Summary Schemas and Endpoints
+# =============================================================================
+
+
+class RosterMetadataOut(BaseModel):
+    roster_id: int
+    month: int
+    year: int
+    version: int
+    roster_status: str
+    created_at: str | None
+    updated_at: str | None
+    generated_at: str | None
+    created_by: str | None
+    entry_count: int
+
+
+class RostersListResponse(BaseModel):
+    page: int
+    page_size: int
+    total_count: int
+    total_pages: int
+    has_next: bool
+    has_previous: bool
+    rosters: list[RosterMetadataOut]
+    message: str
+
+
+class RosterCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    month: int = Field(..., ge=1, le=12, description="Target month (1-12)")
+    year: int = Field(..., ge=2000, le=2100, description="Target year (2000-2100)")
+    created_by: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional creator identifier",
+    )
+
+
+class RosterCreateResponse(RosterMetadataOut):
+    message: str
+
+
+class RosterStatusTransitionResponse(RosterMetadataOut):
+    previous_status: str
+    message: str
+
+
+class RosterGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shift_start: time | None = Field(
+        default=None,
+        description="Optional shift start time (HH:MM or HH:MM:SS) applied to generated entries",
+    )
+    shift_end: time | None = Field(
+        default=None,
+        description="Optional shift end time (HH:MM or HH:MM:SS) applied to generated entries",
+    )
+    changed_by: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional operator name recorded in roster_entry_audit",
+    )
+
+    @model_validator(mode="after")
+    def validate_shift_window(self) -> "RosterGenerateRequest":
+        if (
+            self.shift_start is not None
+            and self.shift_end is not None
+            and self.shift_end <= self.shift_start
+        ):
+            raise ValueError("shift_end must be greater than shift_start.")
+        return self
+
+
+class GeneratedShortageOut(BaseModel):
+    date: str
+    process_id: int
+    process_name: str | None
+    required_staff: int
+    assigned_staff: int
+    shortage: int
+
+
+class RosterGenerateResponse(RosterMetadataOut):
+    created_entries_count: int
+    shift_start: str | None
+    shift_end: str | None
+    changed_by: str | None
+    total_days: int
+    total_operational_days: int
+    total_processes: int
+    total_process_days: int
+    total_required_staff: int
+    total_assigned_staff: int
+    total_shortage: int
+    is_fully_staffed: bool
+    shortages: list[GeneratedShortageOut]
+    message: str
+
+
+class SummaryAssignedEmployeeOut(BaseModel):
+    employee_id: int
+    employee_code: str
+    employee_name: str
+    assignment_id: int
+
+
+class SummaryProcessStaffingOut(BaseModel):
+    process_id: int
+    process_name: str | None
+    required_staff: int
+    assigned_staff: int
+    shortage: int
+    assigned_employees: list[SummaryAssignedEmployeeOut]
+
+
+class SummaryDailyBreakdownOut(BaseModel):
+    date: str
+    is_operational_day: bool
+    total_required_staff: int
+    total_assigned_staff: int
+    total_shortage: int
+    total_entries: int
+    processes: list[SummaryProcessStaffingOut]
+
+
+class SummaryProcessBreakdownOut(BaseModel):
+    process_id: int
+    process_code: str
+    process_name: str
+    brand_id: int
+    operational_days: int
+    fully_staffed_days: int
+    required_staff: int
+    assigned_staff: int
+    shortage: int
+    is_fully_staffed: bool
+
+
+class RosterDashboardSummaryResponse(RosterMetadataOut):
+    total_days: int
+    total_operational_days: int
+    total_processes: int
+    total_process_days: int
+    total_entries: int
+    total_working_entries: int
+    total_required_staff: int
+    total_assigned_staff: int
+    total_shortage: int
+    fully_staffed_process_days: int
+    is_fully_staffed: bool
+    daily_rosters: list[SummaryDailyBreakdownOut]
+    process_breakdown: list[SummaryProcessBreakdownOut]
+    message: str
+
+
+class AuditHistoryItemOut(BaseModel):
+    audit_id: int
+    roster_id: int
+    roster_month: int
+    roster_year: int
+    roster_version: int
+    roster_status: str
+    entry_id: int | None
+    change_action: str
+    old_values: dict[str, Any] | None
+    new_values: dict[str, Any] | None
+    changed_by: str | None
+    changed_at: str | None
+
+
+class AuditHistoryListResponse(BaseModel):
+    page: int
+    page_size: int
+    total_count: int
+    total_pages: int
+    has_next: bool
+    has_previous: bool
+    items: list[AuditHistoryItemOut]
+    message: str
+
+
+@router.get(
+    "/audit-history",
+    response_model=AuditHistoryListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve paginated audit trail from roster_entry_audit",
+)
+def read_audit_history(
+    roster_id: int | None = Query(default=None, gt=0, description="Optional roster ID filter"),
+    entry_id: int | None = Query(default=None, gt=0, description="Optional entry ID filter"),
+    change_action: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=20,
+        description="Optional action filter: CREATE, UPDATE, or DELETE",
+    ),
+    changed_by: str | None = Query(default=None, max_length=100, description="Optional actor filter"),
+    start_date: date | None = Query(default=None, description="Optional start date (YYYY-MM-DD)"),
+    end_date: date | None = Query(default=None, description="Optional end date (YYYY-MM-DD)"),
+    page: int = Query(default=1, ge=1, description="Page number (1-based)"),
+    page_size: int = Query(default=50, ge=1, le=200, description="Items per page (1-200)"),
+    db: Session = Depends(get_db),
+):
+    try:
+        return list_roster_audit_history(
+            db=db,
+            roster_id=roster_id,
+            entry_id=entry_id,
+            change_action=change_action,
+            changed_by=changed_by,
+            start_date=start_date,
+            end_date=end_date,
+            page=page,
+            page_size=page_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in GET /api/roster/audit-history")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while retrieving audit history.",
+        ) from exc
+
+
+@rosters_router.get(
+    "",
+    response_model=RostersListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List existing rosters with optional month, year, status filters and pagination",
+)
+def read_rosters_list(
+    month: int | None = Query(default=None, ge=1, le=12, description="Optional month (1-12)"),
+    year: int | None = Query(default=None, ge=2000, le=2100, description="Optional year (2000-2100)"),
+    roster_status: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=30,
+        description="Optional status filter (Draft, Published, Finalised, Archived)",
+    ),
+    page: int = Query(default=1, ge=1, description="Page number (1-based)"),
+    page_size: int = Query(default=50, ge=1, le=200, description="Items per page (1-200)"),
+    db: Session = Depends(get_db),
+):
+    try:
+        return list_rosters(
+            db=db,
+            month=month,
+            year=year,
+            roster_status=roster_status,
+            page=page,
+            page_size=page_size,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in GET /api/rosters")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while listing rosters.",
+        ) from exc
+
+
+@rosters_router.post(
+    "",
+    response_model=RosterCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new Draft roster for a month and year",
+)
+def create_draft_roster(
+    payload: RosterCreateRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        return create_roster(
+            db=db,
+            month=payload.month,
+            year=payload.year,
+            created_by=payload.created_by,
+        )
+    except DuplicateDraftRosterError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in POST /api/rosters")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while creating Draft roster.",
+        ) from exc
+
+
+@rosters_router.post(
+    "/{roster_id}/generate",
+    response_model=RosterGenerateResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Generate and save monthly roster entries for an empty Draft roster",
+)
+def generate_and_save_roster_endpoint(
+    roster_id: int = Path(..., gt=0, description="Target empty Draft roster ID"),
+    payload: RosterGenerateRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+):
+    try:
+        return commit_generated_monthly_roster(
+            db=db,
+            roster_id=roster_id,
+            shift_start=payload.shift_start if payload is not None else None,
+            shift_end=payload.shift_end if payload is not None else None,
+            changed_by=payload.changed_by if payload is not None else None,
+        )
+    except (ProcessNotFoundError, RosterNotFoundError, RosterEntryNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (RosterAlreadyPopulatedError, DuplicateRosterEntryError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (DraftRosterRequiredError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in POST /api/rosters/%s/generate", roster_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while generating and saving roster entries.",
+        ) from exc
+
+
+@rosters_router.post(
+    "/{roster_id}/publish",
+    response_model=RosterStatusTransitionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Publish an existing Draft roster (Draft -> Published)",
+)
+def publish_roster_endpoint(
+    roster_id: int = Path(..., gt=0, description="Target roster ID"),
+    db: Session = Depends(get_db),
+):
+    try:
+        return publish_roster(db=db, roster_id=roster_id)
+    except RosterNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidRosterStatusTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in POST /api/rosters/%s/publish", roster_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while publishing roster.",
+        ) from exc
+
+
+@rosters_router.post(
+    "/{roster_id}/finalise",
+    response_model=RosterStatusTransitionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Finalise an existing Published roster (Published -> Finalised)",
+)
+def finalise_roster_endpoint(
+    roster_id: int = Path(..., gt=0, description="Target roster ID"),
+    db: Session = Depends(get_db),
+):
+    try:
+        return finalise_roster(db=db, roster_id=roster_id)
+    except RosterNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidRosterStatusTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in POST /api/rosters/%s/finalise", roster_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while finalising roster.",
+        ) from exc
+
+
+@rosters_router.get(
+    "/{roster_id}/summary",
+    response_model=RosterDashboardSummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve read-only dashboard staffing summary and daily/process breakdowns for any roster",
+)
+def read_roster_dashboard_summary(
+    roster_id: int = Path(..., gt=0, description="Target roster ID"),
+    db: Session = Depends(get_db),
+):
+    try:
+        return get_roster_summary(db=db, roster_id=roster_id)
+    except RosterNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in GET /api/rosters/%s/summary", roster_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error while retrieving roster summary.",
         ) from exc

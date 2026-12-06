@@ -14,6 +14,16 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 VALID_CHECK_MODES = {"allocation", "validation"}
+VALID_ROSTER_STATUS_MAP = {
+    "draft": "Draft",
+    "published": "Published",
+    "finalised": "Finalised",
+    "archived": "Archived",
+}
+_VALID_ROSTER_STATUS_TRANSITIONS: dict[tuple[str, str], tuple[str, str]] = {
+    ("draft", "published"): ("Draft", "Published"),
+    ("published", "finalised"): ("Published", "Finalised"),
+}
 VALID_SCHEDULE_STATUS_MAP = {
     "working": "Working",
     "weekly off": "Weekly Off",
@@ -54,6 +64,14 @@ class RosterEntryReferencedByConflictError(Exception):
 
 class DuplicateRosterEntryError(Exception):
     """Raised when a roster entry conflicts with unique (roster_id, assignment_id, roster_date)."""
+
+
+class DuplicateDraftRosterError(Exception):
+    """Raised when creating a Draft roster conflicts with an existing Draft or unique version."""
+
+
+class InvalidRosterStatusTransitionError(Exception):
+    """Raised when an unsupported roster status transition is attempted."""
 
 
 def _parse_roster_date(roster_date: date | datetime | str) -> date:
@@ -2290,6 +2308,354 @@ def generate_monthly_roster(
         raise RuntimeError(
             "Failed to generate monthly roster preview from the database."
         ) from exc
+
+
+def commit_generated_monthly_roster(
+    db: Session,
+    *,
+    roster_id: int,
+    shift_start: time | str | None = None,
+    shift_end: time | str | None = None,
+    changed_by: str | None = None,
+) -> dict[str, Any]:
+    """
+    Generate the complete monthly roster allocation for an empty Draft roster
+    and atomically persist all generated Working assignments into roster_entries
+    (with is_manual_change = FALSE), record CREATE snapshots in roster_entry_audit,
+    and update rosters.generated_at.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+
+    parsed_shift_start = _parse_optional_shift_time(shift_start, "shift_start")
+    parsed_shift_end = _parse_optional_shift_time(shift_end, "shift_end")
+    if (
+        parsed_shift_start is not None
+        and parsed_shift_end is not None
+        and parsed_shift_end <= parsed_shift_start
+    ):
+        raise ValueError("shift_end must be greater than shift_start.")
+
+    normalized_changed_by = _normalize_changed_by(changed_by)
+
+    caller_had_transaction = db.in_transaction()
+    nested_rolled_back = False
+    savepoint = None
+
+    try:
+        try:
+            savepoint = db.begin_nested()
+
+            roster_row = (
+                db.execute(
+                    text(
+                        """
+                        SELECT roster_id, month, year, version, status, generated_at, created_by
+                        FROM rosters
+                        WHERE roster_id = :roster_id
+                        FOR UPDATE
+                        """
+                    ),
+                    {"roster_id": roster_id},
+                )
+                .mappings()
+                .first()
+            )
+            if roster_row is None:
+                raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
+
+            raw_status = roster_row.get("status")
+            if _normalize_status(raw_status) != "draft":
+                raise DraftRosterRequiredError(
+                    f"Roster ID {roster_id} has status '{raw_status}'. "
+                    "Auto-generation can only save entries into a Draft roster."
+                )
+
+            _ensure_roster_has_no_entries(db, roster_id)
+
+            roster_month = int(roster_row["month"])
+            roster_year = int(roster_row["year"])
+
+            preview = generate_monthly_roster(
+                db=db,
+                month=roster_month,
+                year=roster_year,
+                roster_id=roster_id,
+            )
+
+            allocations_to_insert: list[dict[str, Any]] = []
+            shortages: list[dict[str, Any]] = []
+            for day in preview["daily_rosters"]:
+                day_date = date.fromisoformat(day["date"])
+                for proc in day["processes"]:
+                    if int(proc["shortage"]) > 0:
+                        shortages.append(
+                            {
+                                "date": day["date"],
+                                "process_id": int(proc["process_id"]),
+                                "process_name": proc.get("process_name"),
+                                "required_staff": int(proc["required_staff"]),
+                                "assigned_staff": int(proc["assigned_staff"]),
+                                "shortage": int(proc["shortage"]),
+                            }
+                        )
+                    for emp in proc["assigned_employees"]:
+                        allocations_to_insert.append(
+                            {
+                                "roster_id": roster_id,
+                                "employee_id": int(emp["employee_id"]),
+                                "assignment_id": int(emp["assignment_id"]),
+                                "roster_date": day_date,
+                            }
+                        )
+
+            allocations_to_insert.sort(
+                key=lambda item: (
+                    item["roster_date"],
+                    item["assignment_id"],
+                    item["employee_id"],
+                )
+            )
+
+            inserted_rows: list[dict[str, Any]] = []
+            if allocations_to_insert:
+                _acquire_working_entry_advisory_locks(
+                    db,
+                    [
+                        (roster_id, item["employee_id"], item["roster_date"])
+                        for item in allocations_to_insert
+                    ],
+                )
+                _ensure_roster_has_no_entries(db, roster_id)
+
+                shift_start_str = (
+                    parsed_shift_start.isoformat()
+                    if parsed_shift_start is not None
+                    else None
+                )
+                shift_end_str = (
+                    parsed_shift_end.isoformat()
+                    if parsed_shift_end is not None
+                    else None
+                )
+
+                entry_rows_payload = [
+                    {
+                        "roster_id": item["roster_id"],
+                        "employee_id": item["employee_id"],
+                        "assignment_id": item["assignment_id"],
+                        "roster_date": item["roster_date"].isoformat(),
+                        "schedule_status": "Working",
+                        "shift_start": shift_start_str,
+                        "shift_end": shift_end_str,
+                        "is_manual_change": False,
+                    }
+                    for item in allocations_to_insert
+                ]
+
+                inserted_rows = [
+                    dict(r)
+                    for r in db.execute(
+                        text(
+                            """
+                            INSERT INTO roster_entries (
+                                roster_id,
+                                employee_id,
+                                assignment_id,
+                                roster_date,
+                                schedule_status,
+                                shift_start,
+                                shift_end,
+                                is_manual_change
+                            )
+                            SELECT
+                                x.roster_id,
+                                x.employee_id,
+                                x.assignment_id,
+                                x.roster_date,
+                                x.schedule_status,
+                                x.shift_start,
+                                x.shift_end,
+                                x.is_manual_change
+                            FROM jsonb_to_recordset(CAST(:rows_json AS jsonb)) AS x(
+                                roster_id integer,
+                                employee_id integer,
+                                assignment_id integer,
+                                roster_date date,
+                                schedule_status varchar,
+                                shift_start time,
+                                shift_end time,
+                                is_manual_change boolean
+                            )
+                            ORDER BY x.roster_date ASC, x.assignment_id ASC
+                            RETURNING entry_id,
+                                      roster_id,
+                                      employee_id,
+                                      assignment_id,
+                                      roster_date,
+                                      schedule_status,
+                                      shift_start,
+                                      shift_end,
+                                      is_manual_change,
+                                      created_at
+                            """
+                        ),
+                        {"rows_json": json.dumps(entry_rows_payload)},
+                    )
+                    .mappings()
+                    .all()
+                ]
+
+                audit_rows_payload = [
+                    {
+                        "roster_id": int(created["roster_id"]),
+                        "entry_id": int(created["entry_id"]),
+                        "change_action": "CREATE",
+                        "new_values": _serialize_roster_entry_snapshot(created),
+                        "changed_by": normalized_changed_by,
+                    }
+                    for created in inserted_rows
+                ]
+
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO roster_entry_audit (
+                            roster_id,
+                            entry_id,
+                            change_action,
+                            old_values,
+                            new_values,
+                            changed_by
+                        )
+                        SELECT
+                            x.roster_id,
+                            x.entry_id,
+                            x.change_action,
+                            NULL,
+                            x.new_values,
+                            x.changed_by
+                        FROM jsonb_to_recordset(CAST(:audit_rows_json AS jsonb)) AS x(
+                            roster_id integer,
+                            entry_id integer,
+                            change_action varchar,
+                            new_values jsonb,
+                            changed_by varchar
+                        )
+                        """
+                    ),
+                    {"audit_rows_json": json.dumps(audit_rows_payload)},
+                )
+
+            updated_roster_row = (
+                db.execute(
+                    text(
+                        """
+                        UPDATE rosters
+                        SET generated_at = CURRENT_TIMESTAMP
+                        WHERE roster_id = :roster_id
+                        RETURNING roster_id, month, year, version, status, generated_at, created_by
+                        """
+                    ),
+                    {"roster_id": roster_id},
+                )
+                .mappings()
+                .one()
+            )
+
+            savepoint.commit()
+
+        except IntegrityError as exc:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            if _is_duplicate_roster_assignment_integrity_error(exc):
+                raise DuplicateRosterEntryError(
+                    f"Roster {roster_id} already has an entry conflicting with the generated schedule."
+                ) from exc
+            raise
+        except Exception:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            raise
+
+        if not caller_had_transaction:
+            db.commit()
+
+        created_count = len(inserted_rows)
+        serialized_meta = _serialize_roster_metadata_row(
+            {**dict(updated_roster_row), "entry_count": created_count}
+        )
+
+        if created_count == 0:
+            message = (
+                f"Generated 0 roster entries for Roster #{roster_id} "
+                f"(no assignable operational staffing found)."
+            )
+        elif int(preview["total_shortage"]) > 0:
+            message = (
+                f"Generated and saved {created_count} roster entries for Roster #{roster_id} "
+                f"with {preview['total_shortage']} unfilled staffing slot(s)."
+            )
+        else:
+            message = f"Generated and saved {created_count} roster entries for Roster #{roster_id}."
+
+        return {
+            **serialized_meta,
+            "created_entries_count": created_count,
+            "shift_start": (
+                parsed_shift_start.isoformat()
+                if parsed_shift_start is not None
+                else None
+            ),
+            "shift_end": (
+                parsed_shift_end.isoformat()
+                if parsed_shift_end is not None
+                else None
+            ),
+            "changed_by": normalized_changed_by,
+            "total_days": int(preview["total_days"]),
+            "total_operational_days": int(preview["total_operational_days"]),
+            "total_processes": int(preview["total_processes"]),
+            "total_process_days": int(preview["total_process_days"]),
+            "total_required_staff": int(preview["total_required_staff"]),
+            "total_assigned_staff": int(preview["total_assigned_staff"]),
+            "total_shortage": int(preview["total_shortage"]),
+            "is_fully_staffed": bool(preview["is_fully_staffed"]),
+            "shortages": shortages,
+            "message": message,
+        }
+
+    except (
+        ProcessNotFoundError,
+        RosterNotFoundError,
+        RosterEntryNotFoundError,
+        DraftRosterRequiredError,
+        RosterAlreadyPopulatedError,
+        DuplicateRosterEntryError,
+        ValueError,
+        RuntimeError,
+    ):
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        logger.exception(
+            "Database error committing generated monthly roster for roster_id=%s",
+            roster_id,
+        )
+        raise RuntimeError(
+            "Failed to generate and save monthly roster entries in the database."
+        ) from exc
+    except Exception:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
 
 
 # =============================================================================
@@ -4644,6 +5010,883 @@ def get_roster_entries(
         raise RuntimeError(
             "Failed to retrieve roster entries from the database."
         ) from exc
+    finally:
+        if not caller_had_transaction and db.in_transaction():
+            db.rollback()
+
+
+# =============================================================================
+# Phase 5: Roster Lifecycle Management & Dashboard Summary
+# =============================================================================
+
+
+def _validate_required_month_year(month: int, year: int) -> tuple[int, int]:
+    """Validate calendar month (1-12) and year (2000-2100) rejecting booleans."""
+    if not isinstance(month, int) or isinstance(month, bool) or month < 1 or month > 12:
+        raise ValueError("month must be an integer between 1 and 12.")
+    if not isinstance(year, int) or isinstance(year, bool) or year < 2000 or year > 2100:
+        raise ValueError("year must be an integer between 2000 and 2100.")
+    return month, year
+
+
+def _serialize_roster_metadata_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a rosters row into API metadata (using generated_at as created_at)."""
+    generated_at = row.get("generated_at")
+    generated_iso = generated_at.isoformat() if generated_at is not None else None
+    return {
+        "roster_id": int(row["roster_id"]),
+        "month": int(row["month"]),
+        "year": int(row["year"]),
+        "version": int(row["version"]),
+        "roster_status": row["status"],
+        "created_at": generated_iso,
+        "updated_at": None,
+        "generated_at": generated_iso,
+        "created_by": row.get("created_by"),
+        "entry_count": int(row.get("entry_count") or 0),
+    }
+
+
+def _acquire_roster_period_lock(db: Session, month: int, year: int) -> None:
+    """Serialize concurrent roster creations for the same (month, year) period."""
+    canonical = f"smart_roster:p5:create_roster:v1:{year:04d}:{month:02d}".encode("utf-8")
+    digest = hashlib.sha256(canonical).digest()
+    lock_key_1, lock_key_2 = struct.unpack(">ii", digest[:8])
+    db.execute(
+        text(
+            "SELECT pg_advisory_xact_lock("
+            "CAST(:lock_key_1 AS integer), "
+            "CAST(:lock_key_2 AS integer))"
+        ),
+        {"lock_key_1": lock_key_1, "lock_key_2": lock_key_2},
+    )
+
+
+def list_rosters(
+    db: Session,
+    month: int | None = None,
+    year: int | None = None,
+    roster_status: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """
+    List existing rosters with optional month, year, and status filters plus pagination.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if month is not None and (
+        not isinstance(month, int) or isinstance(month, bool) or month < 1 or month > 12
+    ):
+        raise ValueError("month must be an integer between 1 and 12.")
+    if year is not None and (
+        not isinstance(year, int) or isinstance(year, bool) or year < 2000 or year > 2100
+    ):
+        raise ValueError("year must be an integer between 2000 and 2100.")
+    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+        raise ValueError("page must be an integer >= 1.")
+    if (
+        not isinstance(page_size, int)
+        or isinstance(page_size, bool)
+        or page_size < 1
+        or page_size > 200
+    ):
+        raise ValueError("page_size must be an integer between 1 and 200.")
+
+    canonical_status: str | None = None
+    if roster_status is not None:
+        if not isinstance(roster_status, str) or not roster_status.strip():
+            raise ValueError("roster_status must be a non-empty string when provided.")
+        canonical_status = VALID_ROSTER_STATUS_MAP.get(_normalize_status(roster_status))
+        if canonical_status is None:
+            allowed = ", ".join(VALID_ROSTER_STATUS_MAP.values())
+            raise ValueError(
+                f"Invalid roster_status '{roster_status}'. Allowed values: {allowed}."
+            )
+
+    conditions: list[str] = []
+    params: dict[str, Any] = {}
+    if month is not None:
+        conditions.append("r.month = :month")
+        params["month"] = month
+    if year is not None:
+        conditions.append("r.year = :year")
+        params["year"] = year
+    if canonical_status is not None:
+        conditions.append("LOWER(TRIM(COALESCE(r.status, ''))) = :roster_status_norm")
+        params["roster_status_norm"] = _normalize_status(canonical_status)
+
+    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    caller_had_transaction = db.in_transaction()
+
+    try:
+        total_count = int(
+            db.execute(
+                text(f"SELECT COUNT(*) FROM rosters r {where_sql}"),
+                params,
+            ).scalar_one()
+        )
+        offset = (page - 1) * page_size
+        rows = (
+            db.execute(
+                text(
+                    f"""
+                    SELECT r.roster_id,
+                           r.month,
+                           r.year,
+                           r.version,
+                           r.status,
+                           r.generated_at,
+                           r.created_by,
+                           COALESCE(ec.entry_count, 0) AS entry_count
+                    FROM rosters r
+                    LEFT JOIN (
+                        SELECT roster_id, COUNT(*) AS entry_count
+                        FROM roster_entries
+                        GROUP BY roster_id
+                    ) ec ON ec.roster_id = r.roster_id
+                    {where_sql}
+                    ORDER BY r.year DESC, r.month DESC, r.version DESC, r.roster_id DESC
+                    LIMIT :limit OFFSET :offset
+                    """
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
+            .mappings()
+            .all()
+        )
+        rosters = [_serialize_roster_metadata_row(dict(row)) for row in rows]
+        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
+        return {
+            "page": page,
+            "page_size": page_size,
+            "total_count": total_count,
+            "total_pages": total_pages,
+            "has_next": page < total_pages,
+            "has_previous": total_count > 0 and page > 1,
+            "rosters": rosters,
+            "message": (
+                f"Retrieved {len(rosters)} {'roster' if len(rosters) == 1 else 'rosters'}."
+                if rosters
+                else "No rosters matched the specified criteria."
+            ),
+        }
+    except ValueError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception("Database error listing rosters")
+        raise RuntimeError("Failed to list rosters from the database.") from exc
+    finally:
+        if not caller_had_transaction and db.in_transaction():
+            db.rollback()
+
+
+def create_roster(
+    db: Session,
+    month: int,
+    year: int,
+    created_by: str | None = None,
+) -> dict[str, Any]:
+    """
+    Create a new Draft roster for (month, year) inside an atomic transaction.
+
+    Prevents duplicate active Draft rosters for the same period and increments
+    version cleanly when only non-Draft historical versions exist.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    _validate_required_month_year(month, year)
+    normalized_created_by = _normalize_changed_by(created_by)
+
+    caller_had_transaction = db.in_transaction()
+    nested_rolled_back = False
+    savepoint = None
+
+    try:
+        try:
+            savepoint = db.begin_nested()
+            _acquire_roster_period_lock(db, month, year)
+
+            existing_rows = (
+                db.execute(
+                    text(
+                        """
+                        SELECT roster_id, version, status
+                        FROM rosters
+                        WHERE month = :month
+                          AND year = :year
+                        ORDER BY version DESC
+                        FOR UPDATE
+                        """
+                    ),
+                    {"month": month, "year": year},
+                )
+                .mappings()
+                .all()
+            )
+
+            for row in existing_rows:
+                if _normalize_status(row.get("status")) == "draft":
+                    raise DuplicateDraftRosterError(
+                        f"A Draft roster already exists for {year:04d}-{month:02d} "
+                        f"(roster_id={row['roster_id']}, version={row['version']})."
+                    )
+
+            next_version = (
+                max(int(row["version"]) for row in existing_rows) + 1
+                if existing_rows
+                else 1
+            )
+
+            created_row = (
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO rosters (month, year, version, status, created_by)
+                        VALUES (:month, :year, :version, 'Draft', :created_by)
+                        RETURNING roster_id, month, year, version, status, generated_at, created_by
+                        """
+                    ),
+                    {
+                        "month": month,
+                        "year": year,
+                        "version": next_version,
+                        "created_by": normalized_created_by,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+            savepoint.commit()
+        except IntegrityError as exc:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            raise DuplicateDraftRosterError(
+                f"Roster creation conflicted with an existing version for {year:04d}-{month:02d}."
+            ) from exc
+        except Exception:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            raise
+
+        if not caller_had_transaction:
+            db.commit()
+
+        serialized = _serialize_roster_metadata_row({**dict(created_row), "entry_count": 0})
+        return {
+            **serialized,
+            "message": "Draft roster created successfully.",
+        }
+    except (DuplicateDraftRosterError, ValueError):
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        logger.exception("Database error creating roster month=%s year=%s", month, year)
+        raise RuntimeError("Failed to create roster in the database.") from exc
+    except Exception:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+
+
+def _transition_roster_status(
+    db: Session,
+    roster_id: int,
+    target_status: str,
+) -> dict[str, Any]:
+    """
+    Transition an existing roster along strictly supported lifecycle edges:
+    Draft -> Published, Published -> Finalised.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+
+    normalized_target = _normalize_status(target_status)
+    caller_had_transaction = db.in_transaction()
+    nested_rolled_back = False
+    savepoint = None
+
+    try:
+        try:
+            savepoint = db.begin_nested()
+            row = (
+                db.execute(
+                    text(
+                        """
+                        SELECT roster_id, month, year, version, status, generated_at, created_by
+                        FROM rosters
+                        WHERE roster_id = :roster_id
+                        FOR UPDATE
+                        """
+                    ),
+                    {"roster_id": roster_id},
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
+
+            current_raw_status = str(row["status"])
+            transition_pair = _VALID_ROSTER_STATUS_TRANSITIONS.get(
+                (_normalize_status(current_raw_status), normalized_target)
+            )
+            if transition_pair is None:
+                required_source = "Draft" if normalized_target == "published" else "Published"
+                raise InvalidRosterStatusTransitionError(
+                    f"Cannot transition roster {roster_id} from '{current_raw_status}' "
+                    f"to '{target_status}'. Only '{required_source}' rosters can transition to '{target_status}'."
+                )
+
+            previous_canonical, target_canonical = transition_pair
+            updated_row = (
+                db.execute(
+                    text(
+                        """
+                        UPDATE rosters
+                        SET status = :new_status
+                        WHERE roster_id = :roster_id
+                        RETURNING roster_id, month, year, version, status, generated_at, created_by
+                        """
+                    ),
+                    {"new_status": target_canonical, "roster_id": roster_id},
+                )
+                .mappings()
+                .one()
+            )
+            entry_count = int(
+                db.execute(
+                    text("SELECT COUNT(*) FROM roster_entries WHERE roster_id = :roster_id"),
+                    {"roster_id": roster_id},
+                ).scalar_one()
+            )
+            savepoint.commit()
+        except Exception:
+            if savepoint is not None:
+                savepoint.rollback()
+                nested_rolled_back = True
+            raise
+
+        if not caller_had_transaction:
+            db.commit()
+
+        serialized = _serialize_roster_metadata_row(
+            {**dict(updated_row), "entry_count": entry_count}
+        )
+        return {
+            **serialized,
+            "previous_status": previous_canonical,
+            "message": f"Roster {roster_id} transitioned from {previous_canonical} to {target_canonical}.",
+        }
+    except (RosterNotFoundError, InvalidRosterStatusTransitionError, ValueError):
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        logger.exception(
+            "Database error transitioning roster_id=%s target_status=%s",
+            roster_id,
+            target_status,
+        )
+        raise RuntimeError("Failed to update roster status in the database.") from exc
+    except Exception:
+        if not nested_rolled_back or not caller_had_transaction:
+            db.rollback()
+        raise
+
+
+def publish_roster(db: Session, roster_id: int) -> dict[str, Any]:
+    """Transition an existing Draft roster to Published status."""
+    return _transition_roster_status(db, roster_id, "Published")
+
+
+def finalise_roster(db: Session, roster_id: int) -> dict[str, Any]:
+    """Transition an existing Published roster to Finalised status."""
+    return _transition_roster_status(db, roster_id, "Finalised")
+
+
+def get_roster_summary(db: Session, roster_id: int) -> dict[str, Any]:
+    """
+    Compute read-only staffing summary, daily breakdown, and process-level breakdown
+    for any existing roster (populated or empty) using constant batched queries.
+
+    Respects Modules 1-3 operating-day, required-staff, and Working-entry rules
+    without modifying entries or running automated validation.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(roster_id, int) or isinstance(roster_id, bool) or roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+
+    caller_had_transaction = db.in_transaction()
+
+    try:
+        # Query 1: Fetch roster metadata
+        roster_row = (
+            db.execute(
+                text(
+                    """
+                    SELECT roster_id, month, year, version, status, generated_at, created_by
+                    FROM rosters
+                    WHERE roster_id = :roster_id
+                    """
+                ),
+                {"roster_id": roster_id},
+            )
+            .mappings()
+            .first()
+        )
+        if roster_row is None:
+            raise RosterNotFoundError(f"Roster with ID {roster_id} was not found.")
+
+        month = int(roster_row["month"])
+        year = int(roster_row["year"])
+        _, total_days = calendar.monthrange(year, month)
+        month_start = date(year, month, 1)
+        month_end = date(year, month, total_days)
+
+        # Query 2: Batch-fetch all processes
+        process_rows = (
+            db.execute(
+                text(
+                    """
+                    SELECT process_id, brand_id, process_code, process_name, status
+                    FROM processes
+                    ORDER BY process_id ASC
+                    """
+                )
+            )
+            .mappings()
+            .all()
+        )
+        active_processes = [
+            dict(p) for p in process_rows if _normalize_status(p.get("status")) == "active"
+        ]
+
+        # Query 3: Batch-fetch candidate process_rules overlapping this month in exact precedence order
+        rules_by_process: dict[int, list[dict[str, Any]]] = {}
+        all_rule_ids: list[int] = []
+        if active_processes:
+            rule_rows = (
+                db.execute(
+                    text(
+                        """
+                        SELECT rule_id, process_id, operating_type, effective_from, effective_to
+                        FROM process_rules
+                        WHERE effective_from <= :month_end
+                          AND (effective_to IS NULL OR effective_to >= :month_start)
+                        ORDER BY process_id ASC,
+                                 effective_from DESC,
+                                 (effective_to IS NULL) ASC,
+                                 rule_id DESC
+                        """
+                    ),
+                    {"month_start": month_start, "month_end": month_end},
+                )
+                .mappings()
+                .all()
+            )
+            for rr in rule_rows:
+                pid = int(rr["process_id"])
+                rules_by_process.setdefault(pid, []).append(dict(rr))
+                all_rule_ids.append(int(rr["rule_id"]))
+
+        # Query 4: Batch-fetch all process_day_rules for candidate rules
+        day_rules_lookup: dict[tuple[int, int], dict[str, Any]] = {}
+        if all_rule_ids:
+            day_rule_rows = (
+                db.execute(
+                    text(
+                        """
+                        SELECT day_rule_id, rule_id, day_of_week, is_operational, minimum_staff
+                        FROM process_day_rules
+                        WHERE rule_id IN :rule_ids
+                        """
+                    ).bindparams(bindparam("rule_ids", expanding=True)),
+                    {"rule_ids": all_rule_ids},
+                )
+                .mappings()
+                .all()
+            )
+            for dr in day_rule_rows:
+                day_rules_lookup[(int(dr["rule_id"]), int(dr["day_of_week"]))] = dict(dr)
+
+        # Query 5: Batch-fetch all saved roster_entries for this roster month
+        entry_rows = (
+            db.execute(
+                text(
+                    """
+                    SELECT re.entry_id,
+                           re.roster_date,
+                           re.employee_id,
+                           re.assignment_id,
+                           re.schedule_status,
+                           e.full_name     AS employee_name,
+                           e.employee_code AS employee_code,
+                           ea.process_id   AS process_id
+                    FROM roster_entries re
+                    LEFT JOIN employees e ON e.employee_id = re.employee_id
+                    LEFT JOIN employee_assignments ea ON ea.assignment_id = re.assignment_id
+                    WHERE re.roster_id = :roster_id
+                      AND re.roster_date >= :month_start
+                      AND re.roster_date <= :month_end
+                    ORDER BY re.roster_date ASC, e.full_name ASC, re.entry_id ASC
+                    """
+                ),
+                {
+                    "roster_id": roster_id,
+                    "month_start": month_start,
+                    "month_end": month_end,
+                },
+            )
+            .mappings()
+            .all()
+        )
+
+        total_entries = len(entry_rows)
+        total_working_entries = 0
+        entries_count_by_date: dict[date, int] = {}
+        working_by_date_proc: dict[tuple[date, int], dict[int, dict[str, Any]]] = {}
+
+        for er in entry_rows:
+            r_date = er["roster_date"]
+            entries_count_by_date[r_date] = entries_count_by_date.get(r_date, 0) + 1
+            if _normalize_status(er.get("schedule_status")) != "working":
+                continue
+            total_working_entries += 1
+            if er.get("process_id") is None or er.get("employee_id") is None:
+                continue
+            key = (r_date, int(er["process_id"]))
+            emp_id = int(er["employee_id"])
+            bucket = working_by_date_proc.setdefault(key, {})
+            if emp_id not in bucket:
+                bucket[emp_id] = {
+                    "employee_id": emp_id,
+                    "employee_code": er.get("employee_code") or "",
+                    "employee_name": er.get("employee_name") or f"Employee #{emp_id}",
+                    "assignment_id": int(er["assignment_id"]),
+                }
+
+        daily_rosters: list[dict[str, Any]] = []
+        process_agg: dict[int, dict[str, Any]] = {}
+        distinct_operational_process_ids: set[int] = set()
+        total_operational_days = 0
+        total_process_days = 0
+        fully_staffed_process_days = 0
+        total_required_staff = 0
+        total_assigned_staff = 0
+        total_shortage = 0
+
+        for day in range(1, total_days + 1):
+            current_date = date(year, month, day)
+            pg_weekday = _to_postgres_weekday(current_date)
+
+            day_processes: list[dict[str, Any]] = []
+            day_required = 0
+            day_assigned = 0
+            day_shortage = 0
+
+            for proc in active_processes:
+                proc_id = int(proc["process_id"])
+                effective_rule = None
+                for candidate_rule in rules_by_process.get(proc_id, []):
+                    eff_from = candidate_rule["effective_from"]
+                    eff_to = candidate_rule["effective_to"]
+                    if eff_from <= current_date and (eff_to is None or eff_to >= current_date):
+                        effective_rule = candidate_rule
+                        break
+
+                if effective_rule is None:
+                    continue
+
+                day_rule = day_rules_lookup.get((int(effective_rule["rule_id"]), pg_weekday))
+                if day_rule is None or not bool(day_rule["is_operational"]):
+                    continue
+
+                req_staff = max(0, int(day_rule["minimum_staff"] or 0))
+                assigned_employees = list(
+                    working_by_date_proc.get((current_date, proc_id), {}).values()
+                )
+                assigned_count = len(assigned_employees)
+                shortage = max(0, req_staff - assigned_count)
+
+                distinct_operational_process_ids.add(proc_id)
+                total_process_days += 1
+                if shortage == 0:
+                    fully_staffed_process_days += 1
+
+                day_required += req_staff
+                day_assigned += assigned_count
+                day_shortage += shortage
+
+                day_processes.append(
+                    {
+                        "process_id": proc_id,
+                        "process_name": proc["process_name"],
+                        "required_staff": req_staff,
+                        "assigned_staff": assigned_count,
+                        "shortage": shortage,
+                        "assigned_employees": assigned_employees,
+                    }
+                )
+
+                agg = process_agg.get(proc_id)
+                if agg is None:
+                    agg = {
+                        "process_id": proc_id,
+                        "process_code": proc.get("process_code") or "",
+                        "process_name": proc["process_name"],
+                        "brand_id": int(proc["brand_id"]),
+                        "operational_days": 0,
+                        "fully_staffed_days": 0,
+                        "required_staff": 0,
+                        "assigned_staff": 0,
+                        "shortage": 0,
+                    }
+                    process_agg[proc_id] = agg
+
+                agg["operational_days"] += 1
+                if shortage == 0:
+                    agg["fully_staffed_days"] += 1
+                agg["required_staff"] += req_staff
+                agg["assigned_staff"] += assigned_count
+                agg["shortage"] += shortage
+
+            is_operational_day = len(day_processes) > 0
+            if is_operational_day:
+                total_operational_days += 1
+
+            total_required_staff += day_required
+            total_assigned_staff += day_assigned
+            total_shortage += day_shortage
+
+            daily_rosters.append(
+                {
+                    "date": current_date.isoformat(),
+                    "is_operational_day": is_operational_day,
+                    "total_required_staff": day_required,
+                    "total_assigned_staff": day_assigned,
+                    "total_shortage": day_shortage,
+                    "total_entries": entries_count_by_date.get(current_date, 0),
+                    "processes": day_processes,
+                }
+            )
+
+        process_breakdown = [
+            {
+                **agg,
+                "is_fully_staffed": agg["shortage"] == 0,
+            }
+            for agg in sorted(process_agg.values(), key=lambda item: item["process_id"])
+        ]
+
+        roster_meta = _serialize_roster_metadata_row(
+            {**dict(roster_row), "entry_count": total_entries}
+        )
+        return {
+            **roster_meta,
+            "total_days": total_days,
+            "total_operational_days": total_operational_days,
+            "total_processes": len(distinct_operational_process_ids),
+            "total_process_days": total_process_days,
+            "total_entries": total_entries,
+            "total_working_entries": total_working_entries,
+            "total_required_staff": total_required_staff,
+            "total_assigned_staff": total_assigned_staff,
+            "total_shortage": total_shortage,
+            "fully_staffed_process_days": fully_staffed_process_days,
+            "is_fully_staffed": total_shortage == 0,
+            "daily_rosters": daily_rosters,
+            "process_breakdown": process_breakdown,
+            "message": f"Retrieved dashboard staffing summary for roster {roster_id}.",
+        }
+    except (RosterNotFoundError, ValueError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "Database error building roster summary for roster_id=%s", roster_id
+        )
+        raise RuntimeError("Failed to compute roster summary from the database.") from exc
+    finally:
+        if not caller_had_transaction and db.in_transaction():
+            db.rollback()
+
+
+_VALID_AUDIT_ACTIONS = {
+    "create": "CREATE",
+    "update": "UPDATE",
+    "delete": "DELETE",
+}
+
+
+def _decode_jsonb_snapshot(raw_val: Any) -> dict[str, Any] | None:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, dict):
+        return raw_val
+    if isinstance(raw_val, str):
+        return json.loads(raw_val)
+    return dict(raw_val)
+
+
+def list_roster_audit_history(
+    db: Session,
+    *,
+    roster_id: int | None = None,
+    entry_id: int | None = None,
+    change_action: str | None = None,
+    changed_by: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> dict[str, Any]:
+    """
+    Read-only paginated retrieval of persisted roster_entry_audit records with
+    parent roster period/status metadata and pre/post JSON snapshots.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+        raise ValueError("page must be an integer >= 1.")
+    if (
+        not isinstance(page_size, int)
+        or isinstance(page_size, bool)
+        or page_size < 1
+        or page_size > 200
+    ):
+        raise ValueError("page_size must be an integer between 1 and 200.")
+
+    if roster_id is not None:
+        _validate_optional_positive_int(roster_id, "roster_id")
+    if entry_id is not None:
+        _validate_optional_positive_int(entry_id, "entry_id")
+
+    canonical_action: str | None = None
+    if change_action is not None:
+        trimmed_action = str(change_action).strip()
+        if trimmed_action:
+            canonical_action = _VALID_AUDIT_ACTIONS.get(trimmed_action.lower())
+            if canonical_action is None:
+                raise ValueError(
+                    "Invalid change_action. Expected one of: CREATE, UPDATE, DELETE."
+                )
+
+    parsed_start = _parse_roster_date(start_date) if start_date is not None else None
+    parsed_end = _parse_roster_date(end_date) if end_date is not None else None
+    if parsed_start is not None and parsed_end is not None and parsed_end < parsed_start:
+        raise ValueError("end_date must be on or after start_date.")
+
+    caller_had_transaction = db.in_transaction()
+    try:
+        clauses = ["1=1"]
+        params: dict[str, Any] = {}
+
+        if roster_id is not None:
+            clauses.append("a.roster_id = :roster_id")
+            params["roster_id"] = roster_id
+        if entry_id is not None:
+            clauses.append("a.entry_id = :entry_id")
+            params["entry_id"] = entry_id
+        if canonical_action is not None:
+            clauses.append("UPPER(TRIM(a.change_action)) = :change_action")
+            params["change_action"] = canonical_action
+        if changed_by is not None and changed_by.strip():
+            clauses.append("COALESCE(a.changed_by, '') ILIKE :changed_by")
+            params["changed_by"] = f"%{changed_by.strip()}%"
+        if parsed_start is not None:
+            clauses.append("a.changed_at >= :start_dt")
+            params["start_dt"] = datetime.combine(parsed_start, time.min)
+        if parsed_end is not None:
+            clauses.append("a.changed_at < :end_exclusive_dt")
+            params["end_exclusive_dt"] = datetime.combine(
+                parsed_end + timedelta(days=1), time.min
+            )
+
+        where_sql = " AND ".join(clauses)
+        total_count = int(
+            db.execute(
+                text(f"SELECT COUNT(*) FROM roster_entry_audit a WHERE {where_sql}"),
+                params,
+            ).scalar_one()
+        )
+        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 0
+        offset = (page - 1) * page_size
+
+        rows = (
+            db.execute(
+                text(
+                    f"""
+                    SELECT
+                        a.audit_id,
+                        a.roster_id,
+                        r.month AS roster_month,
+                        r.year AS roster_year,
+                        r.version AS roster_version,
+                        r.status AS roster_status,
+                        a.entry_id,
+                        a.change_action,
+                        a.old_values,
+                        a.new_values,
+                        a.changed_by,
+                        a.changed_at
+                    FROM roster_entry_audit a
+                    INNER JOIN rosters r ON r.roster_id = a.roster_id
+                    WHERE {where_sql}
+                    ORDER BY a.changed_at DESC, a.audit_id DESC
+                    LIMIT :limit OFFSET :offset
+                    """
+                ),
+                {**params, "limit": page_size, "offset": offset},
+            )
+            .mappings()
+            .all()
+        )
+
+        items = [
+            {
+                "audit_id": int(row["audit_id"]),
+                "roster_id": int(row["roster_id"]),
+                "roster_month": int(row["roster_month"]),
+                "roster_year": int(row["roster_year"]),
+                "roster_version": int(row["roster_version"]),
+                "roster_status": row["roster_status"],
+                "entry_id": int(row["entry_id"]) if row["entry_id"] is not None else None,
+                "change_action": row["change_action"],
+                "old_values": _decode_jsonb_snapshot(row.get("old_values")),
+                "new_values": _decode_jsonb_snapshot(row.get("new_values")),
+                "changed_by": row.get("changed_by"),
+                "changed_at": (
+                    row["changed_at"].isoformat() if row.get("changed_at") is not None else None
+                ),
+            }
+            for row in rows
+        ]
+
+        return {
+            "page": page,
+            "page_size": page_size,
+            "total_count": total_count,
+            "total_pages": total_pages,
+            "has_next": total_pages > 0 and page < total_pages,
+            "has_previous": page > 1 and total_count > 0,
+            "items": items,
+            "message": f"Found {total_count} roster entry audit record(s).",
+        }
+    except ValueError:
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception("Database error querying roster entry audit history")
+        raise RuntimeError("Failed to retrieve audit history from the database.") from exc
     finally:
         if not caller_had_transaction and db.in_transaction():
             db.rollback()

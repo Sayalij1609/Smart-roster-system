@@ -16,6 +16,7 @@ Full-stack workforce scheduling, automated roster generation, validation, approv
 8. [Deployment Guide (Render / Railway + Vercel)](#deployment-guide-render--railway--vercel)
 9. [Security Notes & Scope](#security-notes--scope)
 10. [Tell Us How You Think](#8-tell-us-how-you-think)
+11. [Future Roadmap: Multi-Agent Orchestration & RAG System](#future-roadmap-multi-agent-orchestration--rag-system)
 
 ---
 
@@ -42,8 +43,8 @@ smart-roster-system/
 │   ├── app/
 │   │   ├── database.py                 # SQLAlchemy engine & session setup
 │   │   ├── main.py                     # FastAPI app, CORS, router mounting & startup checks
-│   │   ├── routes/                     # REST endpoints (master, operational, roster, enhancements)
-│   │   ├── services/                   # Scheduling engine, validation, master/op logic & extended schema
+│   │   ├── routes/                     # REST endpoints (auth, master, operational, roster, enhancements)
+│   │   ├── services/                   # Auth rules, scheduling, validation, master/op logic & extended schema
 │   │   └── utils/                      # Export serializers (CSV, TSV, multi-sheet .xlsx)
 │   ├── database/
 │   │   └── schema.sql                  # Idempotent 21-table PostgreSQL DDL
@@ -63,11 +64,12 @@ smart-roster-system/
     │   │   ├── validation/             # Validation triggers, conflicts & AI diagnostics panel
     │   │   ├── Header.jsx
     │   │   └── Sidebar.jsx
-    │   ├── hooks/                      # Reusable data fetching & mutation hooks
+    │   ├── context/                    # Operations Manager authentication session context
+    │   ├── hooks/                      # Auth & reusable data fetching/mutation hooks
     │   ├── layouts/                    # DashboardLayout shell
-    │   ├── pages/                      # Route pages (Home, Dashboard, Roster, Validation, Audit, Employees, Masters)
-    │   ├── routes/                     # AppRoutes & sidebar navigation config
-    │   ├── services/                   # Axios API client & domain service modules
+    │   ├── pages/                      # Route pages (Home, Login, Dashboard, Roster, Validation, Audit, Employees, Masters)
+    │   ├── routes/                     # AppRoutes, ProtectedOpsRoute guard & sidebar config
+    │   ├── services/                   # Axios API client (bearer token interceptor) & domain services
     │   └── utils/                      # Date, formatting & validation helpers
     ├── index.html
     ├── package.json
@@ -386,7 +388,7 @@ npm --prefix frontend run build
 
 ## Security Notes & Scope
 
-- **Authentication / RBAC**: Session authentication and role authorization are not enforced yet (single-workspace mode attributing actors/reviewers via request payloads and audit logs). Add OAuth/JWT middleware and role scoping before public internet exposure.
+- **Authentication / RBAC**: Dashboard and management workspace routes (`/dashboard`, `/roster-management`, `/roster-validation`, `/employees`, `/masters`, `/audit-history`) require Operations Manager sign-in via `/login` (`POST /api/auth/login`, `GET /api/auth/me`) validated against fixed backend rules with signed HMAC-SHA256 bearer tokens ([`auth_service.py`](backend/app/services/auth_service.py), configurable via `OPS_MANAGER_USERNAME` / `OPS_MANAGER_PASSWORD` / `AUTH_SECRET_KEY`). Per-user database accounts and role-scoped endpoint RBAC (`Pod Lead`, `Operations Manager`, `Planner`) are next-phase hardening items before multi-tenant internet deployment.
 - **SQL & Concurrency Safety**: All database queries use parameterized SQLAlchemy `text(...)` bindings (`extra="forbid"` Pydantic inputs), row-level `FOR UPDATE` / PostgreSQL advisory locks on concurrent writes, and nested savepoints on mutations.
 - **Google Sheets & AI Fallbacks**: Spreadsheet sharing uses UTF-8 CSV, native multi-sheet OOXML `.xlsx`, and TSV clipboard export (no OAuth setup needed). AI explanations always work offline via deterministic rule diagnostics and enrich automatically when `GROQ_API_KEY` or `GEMINI_API_KEY` is configured.
 
@@ -442,3 +444,52 @@ npm --prefix frontend run build
 1. **Authentication & Role-Based Access Control (Priority #1)**: Replace open workspace mode and free-text `reviewer_name`/`changed_by` attribution with authenticated accounts (`Planner`, `Pod Lead`, `Operations Manager`, `Employee` self-service) so approval stages and published amendments enforce cryptographic actor identity.
 2. **Monthly Bulk Preload Engine + Isolated Integration Test Fixtures**: Refactor `generate_monthly_roster` to preload eligibility lookups in memory once per month (cutting preview/simulation latency sharply) and isolate all live-DB seeded integration tests inside self-contained rollback fixtures (eliminating seed-state sensitivity in tests such as `test_17_seeded_database_allocation_on_2027_01_04`).
 3. **Interactive Calendar Matrix Grid & Route Code-Splitting**: Add a visual Employee-by-Date calendar matrix alongside the paginated table for drag-and-drop backup swaps, plus Vite dynamic chunk splitting (`manualChunks` / `React.lazy`) to shrink initial JS load size below 500 kB.
+
+---
+
+## Future Roadmap: Multi-Agent Orchestration & RAG System
+
+To evolve Smart Roster from single-step deterministic scheduling + LLM conflict explanation into an intelligent, policy-aware operations copilot, the planned v2 architecture introduces **Multi-Agent Orchestration** paired with **Retrieval-Augmented Generation (RAG)**:
+
+### Planned Multi-Agent + RAG Architecture
+
+```mermaid
+flowchart TB
+    Manager["Operations Manager\n(Natural-Language Goal or Incident)"] --> Sup["Supervisor / Coordinator Agent\n(Task Decomposition & Guardrails)"]
+
+    Sup --> PlanAgent["Scheduling & Fairness Agent\n(Strategy Simulation & Swap Proposals)"]
+    Sup --> HealAgent["Leave & Recovery Agent\n(Real-Time Unavailability Impact & Backups)"]
+    Sup --> AuditAgent["Compliance & Validation Agent\n(Rules, Streaks & SLA Checks)"]
+    Sup --> RagAgent["Policy & Precedent RAG Agent\n(Grounded Retrieval & Plain-English Synthesis)"]
+
+    RagAgent -->|"Hybrid Vector + SQL Search"| VectorDB[("pgvector Knowledge Store\nHR Shift Policies · Brand SLAs\nPast Audit & Conflict Precedents")]
+    PlanAgent --> CoreAPI["Existing Deterministic Roster Engine\n(7 Safety Gates + BFS Bipartite Matching)"]
+    HealAgent --> CoreAPI
+    AuditAgent --> CoreAPI
+
+    PlanAgent --> Proposal["Draft Action Proposal\n(Cited Policy + Diff Impact Preview)"]
+    HealAgent --> Proposal
+    AuditAgent --> Proposal
+    Proposal -->|"Human-in-the-Loop Approval Required"| Manager
+```
+
+### 1. Multi-Agent Responsibilities
+
+- **Supervisor / Coordinator Agent**: Translates natural-language operations requests (for example, *"Re-balance January weekends for Core Operations Pod while keeping Claims SLA at 100%"*) into structured tool calls, coordinates worker agents, and synthesizes a clear summary.
+- **Scheduling & Fairness Agent**: Calls `compare_monthly_allocation_strategies`, `get_weekly_off_equity_report`, and the core deterministic matcher to evaluate alternative roster plans without ever mutating `Published` schedules directly.
+- **Leave & Auto-Healing Recovery Agent**: Monitors approved leaves, comp-offs, and availability changes, simulates multi-day ripple effects, and pre-stages ranked replacement chains across affected pods/queues.
+- **Compliance & Validation Agent**: Audits proposed swaps against all 7 hard eligibility constraints, brand operating windows, consecutive-day fatigue limits, and company labor rules before presenting proposals to leads.
+- **Plain-Language Advisor Agent**: Converts multi-agent diagnostics into non-technical manager briefings (`In Simple Words`, `Why It Matters`, `What to Do Next`) backed strictly by verified database metrics and retrieved policy documents.
+
+### 2. RAG (Retrieval-Augmented Generation) Layer on `pgvector`
+
+Rather than relying purely on static prompts or numerical conflict rows, adding a PostgreSQL **`pgvector`** embedding store beside the existing 21 relational tables enables grounded answers across unstructured operational knowledge:
+
+- **Indexed Knowledge Sources**:
+  - **HR & Labor Policy Documents**: Shift rotation policies, overtime/fatigue limits, holiday compensation rules, and union/client compliance clauses (PDF / Markdown chunks).
+  - **Brand-Specific SLA Playbooks**: Minimum staffing buffers, escalation rules, and preferred backup priority rules per client brand.
+  - **Historical Operational Memory**: Manager approval comments (`roster_approvals.comments`), published emergency amendment reasons (`roster_entry_audit`, `roster_notifications`), and resolved validation conflict notes (`roster_conflicts`).
+- **Retrieval & Grounding Pipeline**:
+  1. Embed incoming conflict context or planner question + run **hybrid retrieval** (`pgvector` cosine similarity + keyword/metadata filtering by `brand_id`, `process_id`, or `pod_id`).
+  2. Supply top grounded policy excerpts + historical resolution precedents alongside real-time SQL fairness metrics into the reasoning prompt.
+  3. Return **cited recommendations** (e.g., quoting the exact client SLA or past precedent showing how a similar shortage was resolved) while leaving final **Draft -> Approved -> Published** execution strictly under human Operations Manager sign-off.

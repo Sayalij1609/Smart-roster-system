@@ -730,6 +730,9 @@ class GoBeyondBasicsTests(unittest.TestCase):
         self.assertEqual(st_exp, 200, msg=p_exp)
         self.assertEqual(p_exp["conflict_id"], cid)
         self.assertIn("Sick", p_exp["root_cause_explanation"])
+        self.assertIn("simple_explanation", p_exp)
+        self.assertIn("what_happened", p_exp["simple_explanation"])
+        self.assertIn("what_to_do_next", p_exp["simple_explanation"])
         self.assertGreater(len(p_exp["recommended_actions"]), 0)
         self.assertGreater(len(p_exp["backup_candidates"]), 0)
 
@@ -808,6 +811,28 @@ class GoBeyondBasicsTests(unittest.TestCase):
             self.assertEqual(p_on["provider"], "groq")
             self.assertEqual(p_on["model"], "llama-3.3-70b-versatile")
             self.assertNotIn("gsk_test_status", json.dumps(p_on))
+
+        # Roster-level plain-English AI analysis (offline Rule Engine + Groq AI mocked)
+        with patch.dict(os.environ, {"GROQ_API_KEY": "", "GEMINI_API_KEY": ""}, clear=False):
+            st_an_off, p_an_off, _ = _asgi_request("GET", f"/api/rosters/{rid7}/ai-analysis")
+            self.assertEqual(st_an_off, 200, msg=p_an_off)
+            self.assertEqual(p_an_off["roster_id"], rid7)
+            self.assertEqual(p_an_off["generation_mode"], "rule_engine")
+            self.assertTrue(p_an_off["headline"])
+            self.assertGreater(len(p_an_off["strengths"]), 0)
+            self.assertGreater(len(p_an_off["step_by_step_next_actions"]), 0)
+
+        with (
+            patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_analysis"}, clear=False),
+            patch(
+                "app.services.roster_enhancements_service.urllib.request.urlopen",
+                side_effect=_fake_urlopen,
+            ),
+        ):
+            st_an_gq, p_an_gq, _ = _asgi_request("GET", f"/api/rosters/{rid7}/ai-analysis")
+            self.assertEqual(st_an_gq, 200, msg=p_an_gq)
+            self.assertEqual(p_an_gq["generation_mode"], "groq")
+            self.assertTrue(p_an_gq["ai_summary"])
 
 
 if __name__ == "__main__":

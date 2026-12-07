@@ -2863,9 +2863,14 @@ def mark_all_notifications_read(db: Session) -> dict[str, Any]:
 # =============================================================================
 
 
-def _optional_groq_narrative(prompt_text: str) -> str | None:
+def _optional_groq_narrative(
+    prompt_text: str,
+    *,
+    system_prompt: str | None = None,
+    max_tokens: int = 450,
+) -> str | None:
     """
-    Generate concise scheduling conflict diagnosis using Groq Cloud
+    Generate plain-English scheduling diagnostics using Groq Cloud
     OpenAI-compatible Chat Completions when GROQ_API_KEY is configured.
     """
     api_key = (os.getenv("GROQ_API_KEY") or "").strip()
@@ -2874,21 +2879,23 @@ def _optional_groq_narrative(prompt_text: str) -> str | None:
 
     model = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
     url = "https://api.groq.com/openai/v1/chat/completions"
+    default_system = (
+        "You are a helpful workforce scheduling advisor explaining rosters to non-technical operations managers. "
+        "Write strictly in very easy-to-understand everyday English without database table names, SQL column names, or technical jargon. "
+        "Keep answers concise, factual, and organized into short clearly labeled lines or bullets."
+    )
     payload = json.dumps(
         {
             "model": model,
             "messages": [
                 {
                     "role": "system",
-                    "content": (
-                        "You are an expert workforce roster operations advisor. "
-                        "Provide clear, concise, factual scheduling conflict diagnostics and remediation steps."
-                    ),
+                    "content": system_prompt or default_system,
                 },
                 {"role": "user", "content": prompt_text},
             ],
             "temperature": 0.2,
-            "max_tokens": 300,
+            "max_tokens": max_tokens,
         }
     ).encode("utf-8")
     req = urllib.request.Request(
@@ -2913,7 +2920,11 @@ def _optional_groq_narrative(prompt_text: str) -> str | None:
         return None
 
 
-def _optional_gemini_narrative(prompt_text: str) -> str | None:
+def _optional_gemini_narrative(
+    prompt_text: str,
+    *,
+    max_tokens: int = 400,
+) -> str | None:
     """
     Optionally enrich diagnostic narrative using Gemini API when GEMINI_API_KEY
     is explicitly configured in the environment. Never raises; returns None cleanly offline.
@@ -2930,7 +2941,7 @@ def _optional_gemini_narrative(prompt_text: str) -> str | None:
     payload = json.dumps(
         {
             "contents": [{"parts": [{"text": prompt_text}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 260},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": max_tokens},
         }
     ).encode("utf-8")
     req = urllib.request.Request(
@@ -2950,12 +2961,21 @@ def _optional_gemini_narrative(prompt_text: str) -> str | None:
         return None
 
 
-def _optional_ai_narrative(prompt_text: str) -> tuple[str | None, str]:
+def _optional_ai_narrative(
+    prompt_text: str,
+    *,
+    system_prompt: str | None = None,
+    max_tokens: int = 450,
+) -> tuple[str | None, str]:
     """Try Groq first (GROQ_API_KEY), then Gemini (GEMINI_API_KEY), else rule_engine."""
-    groq_text = _optional_groq_narrative(prompt_text)
+    groq_text = _optional_groq_narrative(
+        prompt_text,
+        system_prompt=system_prompt,
+        max_tokens=max_tokens,
+    )
     if groq_text:
         return groq_text, "groq"
-    gemini_text = _optional_gemini_narrative(prompt_text)
+    gemini_text = _optional_gemini_narrative(prompt_text, max_tokens=max_tokens)
     if gemini_text:
         return gemini_text, "gemini"
     return None, "rule_engine"
@@ -3244,13 +3264,62 @@ def explain_roster_conflict(
             else "Advisory WARNING: Indicates a staffing gap against minimum headcount or operational coverage without hard eligibility failure."
         )
 
+        # Build plain, non-technical explanation cards alongside detailed evidence
+        top_backup = backups[0] if backups else None
+        backup_suggestion = (
+            f"Assign {top_backup['full_name']} ({top_backup['employee_code']}) as a ready replacement — they are free on this day and ranked #1 for fairness."
+            if top_backup
+            else (
+                f"Ask cross-trained teammate {secondary_backups[0]['full_name']} to cover temporarily, or adjust team rules for this date."
+                if secondary_backups
+                else "No free teammate is available on this date right now; review leave or staffing minimums for this day."
+            )
+        )
+        if "LEAVE" in ct_upper and "leave" in evidence:
+            lv = evidence["leave"]
+            simple_what = f"{emp_label} is marked as working on {conflict_date.isoformat()}, even though their {lv['leave_type']} leave ({lv['start_date']} to {lv['end_date']}) is {lv['status'].lower()}."
+            simple_next = f"Switch their shift on {conflict_date.isoformat()} to Leave, then use a replacement. {backup_suggestion}"
+        elif "COMP_OFF" in ct_upper or "COMP-OFF" in ct_upper:
+            simple_what = f"{emp_label} was scheduled to work on {conflict_date.isoformat()}, which is their approved comp-off rest day."
+            simple_next = f"Update their shift to Comp-Off. {backup_suggestion}"
+        elif "WEEKLY_OFF" in ct_upper or "AVAILABILITY" in ct_upper:
+            av = evidence.get("availability")
+            av_text = av["availability_type"] if av else "not available"
+            simple_what = f"{emp_label} is scheduled to work on {conflict_date.isoformat()} ({evidence['weekday_name']}), which is set as '{av_text}' in their weekly schedule."
+            simple_next = f"Give them a Weekly Off on {evidence['weekday_name']} or pick another available employee. {backup_suggestion}"
+        elif "DOUBLE" in ct_upper or "DUPLICATE" in ct_upper:
+            simple_what = f"{emp_label} is scheduled for more than one working shift on {conflict_date.isoformat()}."
+            simple_next = f"Keep only one shift for {emp_label} on that day and move the extra shift to someone else. {backup_suggestion}"
+        elif "UNDERSTAFFED" in ct_upper or "SHORTAGE" in ct_upper:
+            simple_what = f"{proc_label} does not have enough people working on {conflict_date.isoformat()} ({evidence['weekday_name']}) to meet the daily minimum."
+            simple_next = backup_suggestion
+        else:
+            simple_what = f"There is a scheduling mismatch for {proc_label} on {conflict_date.isoformat()}: {c_row['description']}"
+            simple_next = f"Check employee availability and staffing minimums for this date. {backup_suggestion}"
+
+        simple_why = (
+            "Must be fixed before publishing or finalising because it breaks a scheduling rule."
+            if severity.upper() == "ERROR"
+            else "Heads-up warning: the team may be short-staffed unless another helper covers."
+        )
+        simple_explanation = {
+            "what_happened": simple_what,
+            "why_it_matters": simple_why,
+            "what_to_do_next": simple_next,
+        }
+
         llm_prompt = (
-            "In 2 concise operational sentences, summarize why this conflict occurred "
-            "and recommend the most practical resolution based strictly on the facts below.\n"
-            f"Root cause facts: {root_cause}\nImpact: {impact_analysis}\nActions: {'; '.join(actions)}"
+            "Explain this scheduling problem in very easy-to-understand everyday words for a manager "
+            "(strictly avoid database table names, IDs unless helpful, or technical jargon).\n"
+            "Format your answer into 3 short labeled lines:\n"
+            "In Simple Words: <1 clear sentence saying what went wrong>\n"
+            "Why It Matters: <1 short sentence on team/shift impact>\n"
+            "What to Do Next: <1 clear actionable step naming any recommended replacement below>\n\n"
+            f"Plain Facts:\n- Issue: {simple_what}\n- Impact: {simple_why}\n"
+            f"- Suggested step: {simple_next}"
         )
         ai_narrative, mode = (
-            _optional_ai_narrative(llm_prompt) if use_ai else (None, "rule_engine")
+            _optional_ai_narrative(llm_prompt, max_tokens=360) if use_ai else (None, "rule_engine")
         )
 
         return {
@@ -3262,6 +3331,7 @@ def explain_roster_conflict(
             "conflict_date": conflict_date.isoformat(),
             "generation_mode": mode,
             "ai_summary": ai_narrative,
+            "simple_explanation": simple_explanation,
             "root_cause_explanation": root_cause,
             "impact_analysis": impact_analysis,
             "recommended_actions": actions,
@@ -3341,15 +3411,20 @@ def explain_validation_run(db: Session, validation_id: int) -> dict[str, Any]:
         mode = "rule_engine"
         if explanations:
             sample_facts = "\n".join(
-                f"- [{exp['conflict_type']} | {exp['severity']} | {exp['conflict_date']}] "
-                f"{exp['root_cause_explanation']}"
+                f"- [{exp['conflict_date']} | {exp['severity']}] {exp['simple_explanation']['what_happened']} "
+                f"Recommended: {exp['simple_explanation']['what_to_do_next']}"
                 for exp in explanations[:8]
             )
             run_prompt = (
-                f"Summarize these roster validation conflicts in 2-3 clear sentences and give the highest-priority "
-                f"remediation plan for operations:\n{executive_summary}\nConflicts:\n{sample_facts}"
+                "Summarize these roster check results in very simple, everyday English for an operations manager "
+                "(do not use database table names or technical jargon).\n"
+                "Format cleanly into 3 labeled blocks:\n"
+                "Overall Summary: <1-2 plain sentences>\n"
+                "Main Issues Found:\n- <simple bullet>\n- <simple bullet>\n"
+                "Step-by-Step Fix Plan:\n- <step 1>\n- <step 2>\n\n"
+                f"Overview: {executive_summary}\nIssues:\n{sample_facts}"
             )
-            ai_overview, mode = _optional_ai_narrative(run_prompt)
+            ai_overview, mode = _optional_ai_narrative(run_prompt, max_tokens=480)
 
         return {
             "validation_id": validation_id,
@@ -3366,6 +3441,244 @@ def explain_validation_run(db: Session, validation_id: int) -> dict[str, Any]:
     except SQLAlchemyError as exc:
         logger.exception("Database error explaining validation_id=%s", validation_id)
         raise RuntimeError("Failed to generate validation diagnostics.") from exc
+    finally:
+        if not caller_had_transaction and db.in_transaction():
+            db.rollback()
+
+
+def analyze_roster_plain_english(db: Session, roster_id: int) -> dict[str, Any]:
+    """
+    Generate an easy-to-understand plain-English health analysis and next-step guide
+    for any roster (Draft, Approval, Published, Finalised, or Archived), enriched with
+    Groq AI when GROQ_API_KEY is configured and always usable offline via Rule Engine.
+    """
+    if db is None:
+        raise ValueError("Database session must not be None.")
+    if roster_id <= 0:
+        raise ValueError("roster_id must be a positive integer.")
+
+    caller_had_transaction = db.in_transaction()
+    try:
+        summary = get_roster_summary(db=db, roster_id=roster_id)
+        plan_metrics = _compute_plan_metrics_for_roster(db, roster_id)
+        equity_report = get_weekly_off_equity_report(db, roster_id=roster_id)
+
+        latest_val = (
+            db.execute(
+                text(
+                    """
+                    SELECT validation_id, validation_scope, validation_status,
+                           error_count, warning_count, validated_at
+                    FROM roster_validation_runs
+                    WHERE roster_id = :rid
+                    ORDER BY validation_id DESC
+                    LIMIT 1
+                    """
+                ),
+                {"rid": roster_id},
+            )
+            .mappings()
+            .first()
+        )
+
+        month_num = int(summary["month"])
+        year_num = int(summary["year"])
+        period_label = f"{calendar.month_name[month_num]} {year_num}"
+        roster_status = str(summary["roster_status"])
+        total_entries = int(summary["total_entries"])
+        total_required = int(summary["total_required_staff"])
+        total_assigned = int(summary["total_assigned_staff"])
+        total_shortage = int(summary["total_shortage"])
+        coverage_pct = float(plan_metrics["coverage_pct"])
+        min_days = int(plan_metrics["min_working_days"])
+        max_days = int(plan_metrics["max_working_days"])
+        spread = int(plan_metrics["workload_spread"])
+
+        status_meanings = {
+            "Draft": "This schedule is still a working draft — you can freely generate shifts, add backups, and edit entries.",
+            "Pending Pod Approval": "This schedule has been submitted and is waiting for the Pod Lead to review and approve it.",
+            "Pending Ops Approval": "Pod Lead approved this schedule; it is now waiting for final Operations Manager approval.",
+            "Approved": "Both approval stages passed — you can now publish it to the team.",
+            "Published": "This roster is live and visible to the team. Emergency changes are logged and notify affected staff.",
+            "Finalised": "This schedule is locked as the final official record for the month.",
+            "Archived": "This older version is stored for history and cannot be edited.",
+        }
+        status_explanation = status_meanings.get(
+            roster_status,
+            f"Current roster stage is {roster_status}.",
+        )
+
+        short_procs = sorted(
+            [p for p in summary.get("process_breakdown", []) if int(p.get("shortage", 0)) > 0],
+            key=lambda p: (-int(p.get("shortage", 0)), str(p.get("process_name", ""))),
+        )
+        short_days = [d for d in summary.get("daily_rosters", []) if int(d.get("shortage", 0)) > 0]
+
+        strengths: list[str] = []
+        attention_needed: list[str] = []
+        next_actions: list[str] = []
+
+        if total_entries == 0:
+            headline = (
+                f"Your {period_label} roster (#{roster_id}) is currently empty and ready to auto-generate."
+            )
+            attention_needed.append(
+                f"No shifts have been saved yet, so {total_required} needed team shifts across {summary['total_operational_days']} working days are still open."
+            )
+            next_actions.append(
+                "Go to Roster Management and click 'Auto-Generate Roster' to fill all shifts automatically in one click."
+            )
+            next_actions.append(
+                "Optionally click 'Compare Plans' first if you want to compare Strict Rules vs Fair Rotating Offs vs Employee Preferences."
+            )
+        else:
+            if total_shortage == 0 and total_required > 0:
+                headline = (
+                    f"Great news: Your {period_label} roster (#{roster_id}) has 100% staffing coverage across all {total_required} required shifts."
+                )
+            elif total_required == 0:
+                headline = (
+                    f"Your {period_label} roster (#{roster_id}) has {total_entries} saved entries (no active process staffing demand configured)."
+                )
+            else:
+                headline = (
+                    f"Your {period_label} roster (#{roster_id}) covers {coverage_pct}% of needed shifts, with {total_shortage} open gap(s) still needing coverage."
+                )
+
+            if total_shortage == 0 and total_required > 0:
+                strengths.append(
+                    f"Every process meets its daily minimum staffing target ({total_assigned} of {total_required} shifts covered)."
+                )
+            elif coverage_pct >= 90:
+                strengths.append(
+                    f"Most of the schedule is already filled ({coverage_pct}% coverage, {total_assigned} working assignments)."
+                )
+
+            if plan_metrics["unique_employees_scheduled"] > 0:
+                if spread <= 2:
+                    strengths.append(
+                        f"Workload is evenly shared: team members work between {min_days} and {max_days} days this month."
+                    )
+                else:
+                    attention_needed.append(
+                        f"Some team members are working noticeably more than others ({min_days} to {max_days} working days, spread of {spread} days)."
+                    )
+
+            wknd_spread = int((equity_report.get("summary") or {}).get("weekend_shift_spread", 0))
+            if wknd_spread <= 1 and plan_metrics["weekend_working_shifts"] > 0:
+                strengths.append("Weekend shifts are distributed fairly across the team.")
+            elif wknd_spread > 2:
+                attention_needed.append(
+                    f"Weekend work varies by {wknd_spread} shifts across employees — consider rotating weekend offs more evenly."
+                )
+
+            for sp in short_procs[:4]:
+                attention_needed.append(
+                    f"'{sp['process_name']}' is short by {sp['shortage']} staff shift(s) across {sp['operational_days']} operating day(s)."
+                )
+            if short_days and not short_procs:
+                attention_needed.append(
+                    f"{len(short_days)} day(s) have staffing shortages (earliest: {short_days[0]['date']})."
+                )
+
+        if latest_val is not None:
+            err_cnt = int(latest_val["error_count"] or 0)
+            warn_cnt = int(latest_val["warning_count"] or 0)
+            if err_cnt == 0 and warn_cnt == 0:
+                strengths.append(
+                    f"The last quality check ({latest_val['validation_scope']}) passed cleanly with zero rule errors or warnings."
+                )
+            else:
+                attention_needed.append(
+                    f"The latest {latest_val['validation_scope'].lower()} check found {err_cnt} rule error(s) and {warn_cnt} warning(s)."
+                )
+                if roster_status == "Draft":
+                    next_actions.append(
+                        "Open Roster Validation and click 'AI Diagnose Run' to see exact plain-English fixes and top replacement candidates."
+                    )
+        elif total_entries > 0 and roster_status == "Draft":
+            next_actions.append(
+                "Run Monthly Validation in the Roster Validation page to verify there are no leave, weekly-off, or understaffing issues."
+            )
+
+        if short_procs and total_entries > 0 and roster_status == "Draft":
+            sample_date = short_days[0]["date"] if short_days else f"{year_num:04d}-{month_num:02d}-01"
+            next_actions.append(
+                f"Use 'Find Backups' on Roster Management (for example on {sample_date}) to slot in the fairest available teammates."
+            )
+
+        if roster_status == "Draft" and total_entries > 0:
+            next_actions.append(
+                "When coverage and validation look good, click 'Submit Approval' (for Pod Lead -> Ops Manager review) or 'Publish Roster'."
+            )
+        elif roster_status == "Pending Pod Approval":
+            next_actions.append("Wait for or complete the Pod Lead Review on Roster Management.")
+        elif roster_status == "Pending Ops Approval":
+            next_actions.append("Complete the Operations Manager Review on Roster Management.")
+        elif roster_status == "Approved":
+            next_actions.append("Click 'Publish Approved Roster' to release the schedule to the team.")
+        elif roster_status == "Published":
+            next_actions.append(
+                "Download CSV / Excel / Google Sheets for distribution, amend specific shifts if urgent leaves arise, or click 'Finalise Roster' once the month closes."
+            )
+
+        if not strengths:
+            strengths.append("The roster record is active and properly tracked in version history.")
+
+        prompt_facts = (
+            f"Roster #{roster_id} for {period_label}, currently '{roster_status}'.\n"
+            f"Headline: {headline}\n"
+            f"Coverage: {coverage_pct}% ({total_assigned}/{total_required} shifts filled, {total_shortage} gaps).\n"
+            f"Team spread: {min_days} to {max_days} working days across {plan_metrics['unique_employees_scheduled']} employees.\n"
+            f"What works well: {'; '.join(strengths)}\n"
+            f"What needs attention: {'; '.join(attention_needed) if attention_needed else 'No issues detected.'}\n"
+            f"Next steps: {'; '.join(next_actions)}"
+        )
+        ai_prompt = (
+            "Write a friendly, super easy-to-read manager briefing about this monthly schedule. "
+            "Use everyday words only — no technical terms or database names.\n"
+            "Format clearly into 3 short sections:\n"
+            "What Looks Good:\n- <simple bullet>\n"
+            "What Needs Your Attention:\n- <simple bullet or say 'Everything looks balanced and ready!'>\n"
+            "Easy Next Steps:\n- <step 1>\n- <step 2>\n\n"
+            f"Schedule Facts:\n{prompt_facts}"
+        )
+        ai_summary, mode = _optional_ai_narrative(ai_prompt, max_tokens=500)
+
+        return {
+            "roster_id": roster_id,
+            "period_label": period_label,
+            "month": month_num,
+            "year": year_num,
+            "roster_status": roster_status,
+            "generation_mode": mode,
+            "headline": headline,
+            "status_explanation": status_explanation,
+            "ai_summary": ai_summary,
+            "strengths": strengths,
+            "attention_needed": attention_needed,
+            "step_by_step_next_actions": next_actions,
+            "metrics": {
+                "coverage_pct": coverage_pct,
+                "total_entries": total_entries,
+                "total_required_staff": total_required,
+                "total_assigned_staff": total_assigned,
+                "total_shortage": total_shortage,
+                "unique_employees_scheduled": plan_metrics["unique_employees_scheduled"],
+                "min_working_days": min_days,
+                "max_working_days": max_days,
+                "workload_spread": spread,
+                "weekend_shift_spread": int((equity_report.get("summary") or {}).get("weekend_shift_spread", 0)),
+                "latest_validation_errors": int(latest_val["error_count"]) if latest_val else None,
+                "latest_validation_warnings": int(latest_val["warning_count"]) if latest_val else None,
+            },
+            "message": f"Generated plain-English analysis for Roster #{roster_id}.",
+        }
+    except (RosterNotFoundError, ValueError):
+        raise
+    except SQLAlchemyError as exc:
+        logger.exception("Database error analyzing roster_id=%s", roster_id)
+        raise RuntimeError("Failed to generate plain-English roster analysis.") from exc
     finally:
         if not caller_had_transaction and db.in_transaction():
             db.rollback()

@@ -11,6 +11,7 @@ from app.database import get_db
 from app.services.roster_enhancements_service import (
     PreferenceResourceNotFoundError,
     amend_published_roster_entry,
+    analyze_roster_plain_english,
     balance_team_weekly_offs,
     compare_monthly_allocation_strategies,
     compare_rosters,
@@ -567,6 +568,29 @@ def explain_validation_run_endpoint(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@enhancements_rosters_router.get(
+    "/{roster_id}/ai-analysis",
+    status_code=status.HTTP_200_OK,
+    summary="Generate an easy-to-understand plain-English health summary and action plan for a roster",
+)
+def get_roster_ai_analysis_endpoint(
+    roster_id: int = Path(..., gt=0),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return analyze_roster_plain_english(db, roster_id=roster_id)
+    except RosterNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in GET /api/rosters/%s/ai-analysis", roster_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error generating roster analysis.",
+        ) from exc
 
 
 @enhancements_roster_router.get(

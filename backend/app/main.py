@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from app.database import engine
 from app.services.extended_schema import ensure_extended_schema
+from app.routes.auth_routes import auth_router
 from app.routes.master_data_routes import (
     assignments_router,
     brands_router,
@@ -66,6 +67,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
 app.include_router(enhancements_roster_router)
 app.include_router(enhancements_rosters_router)
 app.include_router(enhancements_operational_router)

@@ -34,6 +34,7 @@ def _asgi_request(
     params: dict[str, object] | None = None,
     json_body: dict[str, object] | None = None,
     raw_bytes: bool = False,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, object, dict[str, str]]:
     query_str = urlencode(params or {}, doseq=True)
     raw_body = (
@@ -42,6 +43,8 @@ def _asgi_request(
     headers: list[tuple[bytes, bytes]] = []
     if json_body is not None:
         headers.append((b"content-type", b"application/json"))
+    for h_key, h_val in (extra_headers or {}).items():
+        headers.append((h_key.lower().encode("ascii"), str(h_val).encode("latin-1")))
 
     async def _call() -> tuple[int, object, dict[str, str]]:
         scope = {
@@ -833,6 +836,55 @@ class GoBeyondBasicsTests(unittest.TestCase):
             self.assertEqual(st_an_gq, 200, msg=p_an_gq)
             self.assertEqual(p_an_gq["generation_mode"], "groq")
             self.assertTrue(p_an_gq["ai_summary"])
+
+    def test_step8_ops_manager_rule_authentication(self) -> None:
+        # 1. Missing or invalid bearer token is rejected
+        st_unauth, _, _ = _asgi_request("GET", "/api/auth/me")
+        self.assertEqual(st_unauth, 401)
+        st_bad_tok, _, _ = _asgi_request(
+            "GET",
+            "/api/auth/me",
+            extra_headers={"Authorization": "Bearer invalid.token.sig"},
+        )
+        self.assertEqual(st_bad_tok, 401)
+
+        # 2. Fixed credentials demo endpoint returns configured backend rule account
+        st_demo, p_demo, _ = _asgi_request("GET", "/api/auth/demo-credentials")
+        self.assertEqual(st_demo, 200, msg=p_demo)
+        self.assertEqual(p_demo["role"], "Operations Manager")
+        self.assertTrue(p_demo["username"])
+        self.assertTrue(p_demo["password"])
+
+        # 3. Wrong password rejected with 401
+        st_bad_pw, _, _ = _asgi_request(
+            "POST",
+            "/api/auth/login",
+            json_body={"username": p_demo["username"], "password": "WrongPassword!"},
+        )
+        self.assertEqual(st_bad_pw, 401)
+
+        # 4. Valid fixed credentials return signed bearer token verified by /api/auth/me
+        st_ok, p_ok, _ = _asgi_request(
+            "POST",
+            "/api/auth/login",
+            json_body={"username": p_demo["username"], "password": p_demo["password"]},
+        )
+        self.assertEqual(st_ok, 200, msg=p_ok)
+        self.assertEqual(p_ok["token_type"], "bearer")
+        self.assertEqual(p_ok["user"]["role"], "Operations Manager")
+        token = p_ok["access_token"]
+
+        st_me, p_me, _ = _asgi_request(
+            "GET",
+            "/api/auth/me",
+            extra_headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(st_me, 200, msg=p_me)
+        self.assertTrue(p_me["authenticated"])
+        self.assertEqual(p_me["user"]["username"], p_demo["username"])
+
+        st_out, _, _ = _asgi_request("POST", "/api/auth/logout")
+        self.assertEqual(st_out, 200)
 
 
 if __name__ == "__main__":

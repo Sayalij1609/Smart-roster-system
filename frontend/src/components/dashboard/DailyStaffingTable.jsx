@@ -40,20 +40,20 @@ function DailyStaffingTable({
   return (
     <section
       aria-label="Daily staffing overview"
-      className="overflow-hidden rounded-xl border border-slate-200 bg-white"
+      className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs"
     >
-      <div className="flex flex-col gap-3 border-b border-slate-200 bg-gradient-to-r from-white to-sky-50/40 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 border-b border-slate-200 bg-gradient-to-r from-white to-sky-50/40 px-5 py-4 lg:flex-row lg:items-center lg:justify-between sm:px-6">
         <div>
           <h3 className="text-base font-bold text-slate-900">
             Daily Staffing Overview
           </h3>
-          <p className="text-xs text-slate-600">
+          <p className="mt-0.5 text-xs text-slate-600">
             Click an operational date row to inspect process-level staffing requirements
             and assigned Working employees.
           </p>
         </div>
 
-        <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-1">
+        <div className="inline-flex shrink-0 self-start rounded-xl border border-slate-200 bg-slate-100/80 p-1 lg:self-auto">
           {[
             { id: 'all', label: `All Days (${safeRows.length})` },
             {
@@ -72,7 +72,7 @@ function DailyStaffingTable({
                 type="button"
                 onClick={() => setDayFilter(tab.id)}
                 className={[
-                  'cursor-pointer rounded-lg px-3 py-1 text-xs font-semibold transition-colors',
+                  'inline-flex h-8 cursor-pointer items-center whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors',
                   active
                     ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-2xs'
                     : 'text-slate-600 hover:text-blue-700',
@@ -89,25 +89,25 @@ function DailyStaffingTable({
         <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
           <thead className="bg-slate-50/90">
             <tr>
-              <th className="w-10 px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="w-12 px-4 py-3.5 text-xs font-semibold text-slate-600 uppercase">
                 <span className="sr-only">Expand</span>
               </th>
-              <th className="px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="whitespace-nowrap px-4 py-3.5 text-xs font-semibold text-slate-600 uppercase">
                 Date
               </th>
-              <th className="px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="whitespace-nowrap px-4 py-3.5 text-center text-xs font-semibold text-slate-600 uppercase">
                 Operational Day
               </th>
-              <th className="px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="whitespace-nowrap px-4 py-3.5 text-right text-xs font-semibold text-slate-600 uppercase">
                 Required Staff
               </th>
-              <th className="px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="whitespace-nowrap px-4 py-3.5 text-right text-xs font-semibold text-slate-600 uppercase">
                 Assigned Staff
               </th>
-              <th className="px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="whitespace-nowrap px-4 py-3.5 text-right text-xs font-semibold text-slate-600 uppercase">
                 Shortage
               </th>
-              <th className="px-4 py-3 text-xs font-semibold text-slate-600 uppercase">
+              <th className="whitespace-nowrap px-5 py-3.5 text-right text-xs font-semibold text-slate-600 uppercase">
                 Staffing Status
               </th>
             </tr>
@@ -192,27 +192,27 @@ function DailyStaffingTable({
                         )}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3">
+                      <td className="whitespace-nowrap px-4 py-3.5 text-center">
                         {isOp ? (
-                          <span className="inline-flex rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-700">
+                          <span className="inline-flex rounded-md border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-semibold text-sky-700">
                             Yes ({processes.length})
                           </span>
                         ) : (
-                          <span className="text-xs text-slate-500">No</span>
+                          <span className="text-xs font-medium text-slate-400">No</span>
                         )}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 font-medium text-sky-700 tabular-nums">
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right font-medium text-sky-700 tabular-nums">
                         {day.total_required_staff}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 font-medium text-teal-700 tabular-nums">
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right font-medium text-teal-700 tabular-nums">
                         {day.total_assigned_staff}
                       </td>
 
                       <td
                         className={[
-                          'whitespace-nowrap px-4 py-3 font-semibold tabular-nums',
+                          'whitespace-nowrap px-4 py-3.5 text-right font-semibold tabular-nums',
                           isOp && shortage > 0
                             ? 'text-rose-600'
                             : 'text-slate-700',
@@ -221,12 +221,12 @@ function DailyStaffingTable({
                         {day.total_shortage}
                       </td>
 
-                      <td className="whitespace-nowrap px-4 py-3">{statusBadge}</td>
+                      <td className="whitespace-nowrap px-5 py-3.5 text-right">{statusBadge}</td>
                     </tr>
 
                     {isExpanded && canExpand && (
                       <tr className="bg-blue-50/30">
-                        <td colSpan={7} className="px-6 py-4">
+                        <td colSpan={7} className="px-6 py-4 sm:px-8">
                           <div className="space-y-2.5">
                             <p className="text-xs font-bold tracking-wide text-blue-700 uppercase">
                               Process Breakdown — {day.date}
@@ -235,22 +235,22 @@ function DailyStaffingTable({
                               <table className="min-w-full divide-y divide-slate-200 text-xs">
                                 <thead className="bg-slate-50">
                                   <tr>
-                                    <th className="px-3 py-2 font-semibold text-slate-600 uppercase">
+                                    <th className="px-4 py-2.5 font-semibold text-slate-600 uppercase">
                                       Process
                                     </th>
-                                    <th className="px-3 py-2 font-semibold text-slate-600 uppercase">
+                                    <th className="px-4 py-2.5 text-right font-semibold text-slate-600 uppercase">
                                       Required
                                     </th>
-                                    <th className="px-3 py-2 font-semibold text-slate-600 uppercase">
+                                    <th className="px-4 py-2.5 text-right font-semibold text-slate-600 uppercase">
                                       Assigned
                                     </th>
-                                    <th className="px-3 py-2 font-semibold text-slate-600 uppercase">
+                                    <th className="px-4 py-2.5 text-right font-semibold text-slate-600 uppercase">
                                       Shortage
                                     </th>
-                                    <th className="px-3 py-2 font-semibold text-slate-600 uppercase">
+                                    <th className="px-4 py-2.5 font-semibold text-slate-600 uppercase">
                                       Status
                                     </th>
-                                    <th className="px-3 py-2 font-semibold text-slate-600 uppercase">
+                                    <th className="px-4 py-2.5 font-semibold text-slate-600 uppercase">
                                       {assignedColumnLabel}
                                     </th>
                                   </tr>
@@ -266,19 +266,19 @@ function DailyStaffingTable({
 
                                     return (
                                       <tr key={proc.process_id}>
-                                        <td className="whitespace-nowrap px-3 py-2.5 font-medium text-slate-900">
+                                        <td className="whitespace-nowrap px-4 py-2.5 font-medium text-slate-900">
                                           {proc.process_name ||
                                             `Process #${proc.process_id}`}
                                         </td>
-                                        <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-slate-700">
+                                        <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums text-slate-700">
                                           {proc.required_staff}
                                         </td>
-                                        <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-slate-700">
+                                        <td className="whitespace-nowrap px-4 py-2.5 text-right tabular-nums text-slate-700">
                                           {proc.assigned_staff}
                                         </td>
                                         <td
                                           className={[
-                                            'whitespace-nowrap px-3 py-2.5 font-semibold tabular-nums',
+                                            'whitespace-nowrap px-4 py-2.5 text-right font-semibold tabular-nums',
                                             procShortage > 0
                                               ? 'text-rose-600'
                                               : 'text-emerald-700',
@@ -286,7 +286,7 @@ function DailyStaffingTable({
                                         >
                                           {proc.shortage}
                                         </td>
-                                        <td className="whitespace-nowrap px-3 py-2.5">
+                                        <td className="whitespace-nowrap px-4 py-2.5">
                                           {procShortage === 0 ? (
                                             <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
                                               Fully Staffed
@@ -297,7 +297,7 @@ function DailyStaffingTable({
                                             </span>
                                           )}
                                         </td>
-                                        <td className="px-3 py-2.5 text-slate-700">
+                                        <td className="px-4 py-2.5 text-slate-700">
                                           {assignedList.length > 0 ? (
                                             <div className="flex flex-wrap gap-1.5">
                                               {assignedList.map((emp) => (

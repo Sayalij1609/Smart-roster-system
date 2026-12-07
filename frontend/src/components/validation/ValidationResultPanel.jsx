@@ -18,6 +18,7 @@ import {
   parseRosterApiError,
 } from '../../services/rosterService';
 import { formatRosterMonthName } from '../../utils/rosterUtils';
+import PlainAiNarrative from '../common/PlainAiNarrative';
 
 function getValidationStatusMeta(statusText) {
   const normalized = String(statusText || '').toLowerCase();
@@ -409,17 +410,16 @@ function ValidationResultPanel({ result }) {
               <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
               <span>AI Diagnostic Overview</span>
               <span className="rounded-full border border-indigo-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-indigo-700 uppercase">
-                {runSummary.generation_mode === 'groq'
-                  ? 'Groq AI'
-                  : runSummary.generation_mode === 'gemini'
-                    ? 'Gemini AI'
-                    : 'Rule Engine'}
+                {runSummary.generation_mode === 'groq' ||
+                runSummary.generation_mode === 'gemini'
+                  ? 'AI Advisor'
+                  : 'Smart Diagnostics'}
               </span>
             </div>
             {runSummary.ai_summary ? (
-              <p className="mt-1.5 rounded-lg border border-indigo-100 bg-white/80 px-3 py-2 font-medium text-indigo-950 leading-relaxed">
-                {runSummary.ai_summary}
-              </p>
+              <div className="mt-2 rounded-lg border border-indigo-100 bg-white/85 px-3.5 py-2.5">
+                <PlainAiNarrative text={runSummary.ai_summary} />
+              </div>
             ) : null}
             <p className="mt-1 leading-relaxed text-slate-700">
               {runSummary.executive_summary}
@@ -606,18 +606,46 @@ function ValidationResultPanel({ result }) {
                         Root-Cause Explanation &amp; Remediation Advisor
                       </span>
                       <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 uppercase">
-                        {exp.generation_mode === 'groq'
-                          ? 'Groq AI'
-                          : exp.generation_mode === 'gemini'
-                            ? 'Gemini AI'
-                            : 'Rule Engine'}
+                        {exp.generation_mode === 'groq' ||
+                        exp.generation_mode === 'gemini'
+                          ? 'AI Advisor'
+                          : 'Smart Diagnostics'}
                       </span>
                     </div>
 
                     {exp.ai_summary ? (
-                      <p className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3 py-2 text-indigo-950 leading-relaxed">
-                        {exp.ai_summary}
-                      </p>
+                      <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3.5 py-2.5">
+                        <PlainAiNarrative text={exp.ai_summary} />
+                      </div>
+                    ) : null}
+
+                    {exp.simple_explanation ? (
+                      <div className="grid grid-cols-1 gap-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-3 text-xs sm:grid-cols-3">
+                        <div>
+                          <span className="block text-[10px] font-bold uppercase tracking-wide text-sky-900">
+                            In Simple Words
+                          </span>
+                          <p className="mt-1 leading-relaxed text-slate-800">
+                            {exp.simple_explanation.what_happened}
+                          </p>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] font-bold uppercase tracking-wide text-amber-900">
+                            Why It Matters
+                          </span>
+                          <p className="mt-1 leading-relaxed text-slate-700">
+                            {exp.simple_explanation.why_it_matters}
+                          </p>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] font-bold uppercase tracking-wide text-emerald-900">
+                            What to Do Next
+                          </span>
+                          <p className="mt-1 leading-relaxed text-slate-800">
+                            {exp.simple_explanation.what_to_do_next}
+                          </p>
+                        </div>
+                      </div>
                     ) : null}
 
                     <p className="leading-relaxed text-slate-800">{exp.root_cause_explanation}</p>

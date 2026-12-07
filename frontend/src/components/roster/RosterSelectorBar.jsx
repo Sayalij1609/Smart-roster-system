@@ -81,7 +81,7 @@ function RosterSelectorBar({
     : '';
 
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+    <section className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs sm:p-6">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
@@ -186,7 +186,7 @@ function RosterSelectorBar({
           </select>
         </div>
 
-        <div className="flex flex-col gap-1.5 sm:col-span-2 lg:col-span-4">
+        <div className="flex flex-col gap-1.5 sm:col-span-2 lg:col-span-3">
           <label
             htmlFor="roster-select-dropdown"
             className="text-xs font-semibold uppercase tracking-wide text-slate-500"
@@ -218,7 +218,7 @@ function RosterSelectorBar({
         {/* Manual Roster ID quick-jump fallback + Refresh/Clear */}
         <form
           onSubmit={handleManualSubmit}
-          className="flex items-end gap-2 sm:col-span-2 lg:col-span-2"
+          className="flex items-end gap-2 sm:col-span-2 lg:col-span-3"
           noValidate
         >
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">

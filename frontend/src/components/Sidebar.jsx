@@ -346,7 +346,7 @@ function Sidebar({
                 aria-hidden="true"
               />
               <span className="truncate font-semibold">
-                All 16 Modules Active
+                Operations Workspace
               </span>
             </div>
           )}

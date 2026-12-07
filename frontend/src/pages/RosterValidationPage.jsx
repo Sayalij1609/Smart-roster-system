@@ -410,21 +410,17 @@ function RosterValidationPage({ initialRosterId = null }) {
               }`}
             />
             <span>
-              {aiStatus.provider === 'groq'
-                ? `Conflict Advisor AI: Groq (${aiStatus.model})`
-                : aiStatus.provider === 'gemini'
-                  ? `Conflict Advisor AI: Gemini (${aiStatus.model})`
-                  : 'Conflict Advisor: Offline Rule Engine (configure GROQ_API_KEY in backend/.env to enable Groq narrative AI)'}
+              AI Conflict Advisor: Explains scheduling issues and recommends ready backup coverage in plain language.
             </span>
           </div>
           <span
-            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wide ${
               aiStatus.ai_configured
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                : 'border-slate-200 bg-white text-slate-600'
+                : 'border-blue-200 bg-white text-blue-700'
             }`}
           >
-            {aiStatus.ai_configured ? `${aiStatus.provider} active` : 'rule_engine'}
+            {aiStatus.ai_configured ? 'AI Enhanced' : 'Smart Diagnostics'}
           </span>
         </div>
       ) : null}

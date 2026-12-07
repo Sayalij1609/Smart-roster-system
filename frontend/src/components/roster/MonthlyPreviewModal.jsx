@@ -234,11 +234,10 @@ function MonthlyPreviewModal({ roster, initialStrategy = null, onClose, onGenera
         <div className="flex items-start gap-2.5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
           <p className="leading-relaxed">
-            Review the fair daily allocations calculated for this empty Draft
-            roster below, optionally apply default shift times, and click{' '}
-            <strong>Generate &amp; Save</strong> to atomically save all entries
-            into PostgreSQL (<code className="font-mono">roster_entries</code>{' '}
-            &amp; <code className="font-mono">roster_entry_audit</code>).
+            Review the balanced daily allocations calculated for this empty Draft
+            roster below, optionally set default shift times, and click{' '}
+            <strong>Generate &amp; Save</strong> to commit all shifts with full
+            change audit history.
           </p>
         </div>
 

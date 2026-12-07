@@ -181,7 +181,7 @@ function AuditHistoryPage({ initialRosterId = null }) {
     <div className="space-y-4">
       <MasterListSection
         title="Roster Audit History"
-        subtitle="Inspect atomic CREATE, UPDATE, and DELETE snapshots persisted in PostgreSQL roster_entry_audit."
+        subtitle="Inspect CREATE, UPDATE, and DELETE historical shift snapshots with full before-and-after change records."
         icon={History}
         onRefresh={() => {
           auditQuery.reload();

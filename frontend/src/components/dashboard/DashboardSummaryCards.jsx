@@ -137,25 +137,24 @@ function DashboardSummaryCards({ summary }) {
           return (
             <div
               key={card.label}
-              className={`relative overflow-hidden rounded-2xl border p-5 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md ${style.border}`}
+              className={`relative flex h-full flex-col justify-between overflow-hidden rounded-2xl border p-5 shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md ${style.border}`}
             >
               <div
                 className={`absolute inset-x-0 top-0 h-1 bg-gradient-to-r ${style.bar}`}
                 aria-hidden="true"
               />
               <div className="flex items-start justify-between gap-4 pt-1">
-                <div className="min-w-0 space-y-1.5">
+                <div className="min-w-0 space-y-2">
                   <p
                     className={`text-[11px] font-bold tracking-wider uppercase ${style.label}`}
                   >
                     {card.label}
                   </p>
                   <p
-                    className={`font-mono text-2xl font-bold tracking-tight tabular-nums ${style.value}`}
+                    className={`font-mono text-2xl font-bold tracking-tight tabular-nums sm:text-3xl ${style.value}`}
                   >
                     {card.value}
                   </p>
-                  <p className="text-xs text-slate-600">{card.subtext}</p>
                 </div>
 
                 <div
@@ -164,6 +163,10 @@ function DashboardSummaryCards({ summary }) {
                   <Icon className="h-5 w-5" aria-hidden="true" />
                 </div>
               </div>
+
+              <p className="mt-3 border-t border-slate-100 pt-2.5 text-xs leading-relaxed text-slate-600">
+                {card.subtext}
+              </p>
             </div>
           );
         })}

@@ -50,7 +50,7 @@ function RosterFiltersBar({
   };
 
   return (
-    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+    <section className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs sm:p-6">
       <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">
           <Filter className="h-4 w-4 text-blue-600" />

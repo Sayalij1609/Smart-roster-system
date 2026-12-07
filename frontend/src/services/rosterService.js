@@ -559,6 +559,20 @@ export async function getAiStatus(options = {}) {
 }
 
 /**
+ * Fetch an easy-to-understand plain-English AI summary and next-step checklist for a roster.
+ */
+export async function getRosterAiAnalysis(rosterId, options = {}) {
+  const numericRosterId = Number(rosterId);
+  if (!Number.isFinite(numericRosterId) || numericRosterId <= 0) {
+    throw new Error('A valid positive roster ID is required.');
+  }
+  const response = await api.get(`/api/rosters/${numericRosterId}/ai-analysis`, {
+    signal: options.signal,
+  });
+  return response.data;
+}
+
+/**
  * Normalize Axios / FastAPI error responses into predictable UI error metadata.
  */
 export function parseRosterApiError(error, options = {}) {

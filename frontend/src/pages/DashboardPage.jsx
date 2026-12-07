@@ -6,6 +6,7 @@ import DashboardControls from '../components/dashboard/DashboardControls';
 import DashboardStateBanner from '../components/dashboard/DashboardStateBanner';
 import DashboardSummaryCards from '../components/dashboard/DashboardSummaryCards';
 import ProcessBreakdownTable from '../components/dashboard/ProcessBreakdownTable';
+import RosterAiAnalysisModal from '../components/roster/RosterAiAnalysisModal';
 import {
   getRosterSummary,
   listRosters,
@@ -15,6 +16,7 @@ import {
 function DashboardPage() {
   const [refreshTick, setRefreshTick] = useState(0);
   const [selectedRosterId, setSelectedRosterId] = useState(null);
+  const [aiAnalysisOpen, setAiAnalysisOpen] = useState(false);
 
   const [rostersResult, setRostersResult] = useState({
     listKey: null,
@@ -162,6 +164,7 @@ function DashboardPage() {
         selectedRosterMeta={selectedRosterMeta}
         onRosterSelect={setSelectedRosterId}
         onRefresh={handleRefresh}
+        onOpenAiAnalysis={() => setAiAnalysisOpen(true)}
         loading={combinedLoading}
       />
 
@@ -177,13 +180,13 @@ function DashboardPage() {
           <DashboardSummaryCards summary={summary} />
 
           {Number(summary.total_entries ?? 0) === 0 && (
-            <section className="flex flex-col gap-3 rounded-xl border border-blue-200 bg-gradient-to-r from-white to-sky-50/50 p-4 text-sm text-slate-700 shadow-2xs sm:flex-row sm:items-center sm:justify-between">
+            <section className="flex flex-col gap-3 rounded-2xl border border-blue-200 bg-gradient-to-r from-white to-sky-50/50 px-5 py-4 text-sm text-slate-700 shadow-xs sm:flex-row sm:items-center sm:justify-between sm:px-6">
               <div className="flex items-start gap-3">
                 <Info
-                  className="mt-0.5 h-4 w-4 shrink-0 text-blue-600"
+                  className="mt-0.5 h-4.5 w-4.5 shrink-0 text-blue-600"
                   aria-hidden="true"
                 />
-                <p>
+                <p className="leading-relaxed">
                   Roster #{summary.roster_id} ({summary.roster_status}) currently
                   contains <strong>0 saved entries</strong> in{' '}
                   <code className="font-mono text-xs text-blue-800">roster_entries</code>. Assigned
@@ -193,7 +196,7 @@ function DashboardPage() {
               </div>
               <Link
                 to={`/roster-management?roster_id=${summary.roster_id}`}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 text-xs font-semibold text-blue-700 transition-colors hover:bg-blue-100"
               >
                 <span>Open Roster Management</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -202,12 +205,12 @@ function DashboardPage() {
           )}
 
           {Number(summary.total_operational_days ?? 0) === 0 && (
-            <section className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/40 p-4 text-sm text-slate-700 shadow-2xs">
+            <section className="flex items-start gap-3 rounded-2xl border border-amber-200 bg-amber-50/40 px-5 py-4 text-sm text-slate-700 shadow-xs sm:px-6">
               <Info
-                className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                className="mt-0.5 h-4.5 w-4.5 shrink-0 text-amber-600"
                 aria-hidden="true"
               />
-              <p>
+              <p className="leading-relaxed">
                 No operational processes are scheduled for this month in active
                 process rules, so required and assigned counts are zero.
               </p>
@@ -222,6 +225,13 @@ function DashboardPage() {
           />
         </>
       )}
+
+      {aiAnalysisOpen && selectedRosterMeta ? (
+        <RosterAiAnalysisModal
+          roster={selectedRosterMeta}
+          onClose={() => setAiAnalysisOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

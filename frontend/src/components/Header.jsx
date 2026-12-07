@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCheck,
   ChevronRight,
+  Home,
   Info,
   Menu,
   RefreshCw,
@@ -148,6 +149,15 @@ function Header({ pageMeta, pageTitle, onOpenMobileMenu }) {
         </div>
 
         <div className="flex shrink-0 items-center gap-3">
+          <Link
+            to="/"
+            title="Return to Home & System Guide"
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
+          >
+            <Home className="h-3.5 w-3.5 text-blue-600" aria-hidden="true" />
+            <span className="hidden sm:inline">Home Guide</span>
+          </Link>
+
           <div className="relative" ref={popoverRef}>
             <button
               type="button"

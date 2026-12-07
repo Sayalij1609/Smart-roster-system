@@ -1,4 +1,4 @@
-import { ArrowRight, Calendar, RefreshCw } from 'lucide-react';
+import { ArrowRight, Calendar, RefreshCw, Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { formatRosterMonthName } from '../../utils/rosterUtils';
 
@@ -19,6 +19,7 @@ function DashboardControls({
   selectedRosterMeta,
   onRosterSelect,
   onRefresh,
+  onOpenAiAnalysis = null,
   loading,
 }) {
   const periodTitle = selectedRosterMeta
@@ -35,8 +36,9 @@ function DashboardControls({
       aria-label="Roster summary selection"
       className="relative overflow-hidden rounded-2xl border border-slate-200/90 bg-gradient-to-br from-white via-sky-50/35 to-indigo-50/50 p-5 shadow-xs sm:p-6"
     >
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div className="space-y-1.5">
+      <div className="space-y-5">
+        {/* Top Row: Roster Identity & Description */}
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700">
               <Calendar
@@ -67,14 +69,15 @@ function DashboardControls({
               {periodTitle}
             </span>
           </h2>
-          <p className="text-sm text-slate-600">
+          <p className="text-sm leading-relaxed text-slate-600">
             Inspect required staffing, saved Working assignments, shortages, and
             process coverage for any existing roster.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="min-w-[260px] flex-1 sm:flex-initial">
+        {/* Bottom Control Toolbar: Evenly Baseline-Aligned */}
+        <div className="flex flex-col gap-3 border-t border-slate-200/80 pt-4 lg:flex-row lg:items-end lg:justify-between">
+          <div className="w-full lg:max-w-md">
             <label
               htmlFor="dashboard-roster-select"
               className="mb-1.5 block text-xs font-bold tracking-wide text-blue-800 uppercase"
@@ -90,7 +93,7 @@ function DashboardControls({
                 )
               }
               disabled={loadingRosters || rosters.length === 0}
-              className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-50"
+              className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-900 shadow-2xs transition focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-50"
             >
               {rosters.length === 0 ? (
                 <option value="">
@@ -108,30 +111,44 @@ function DashboardControls({
             </select>
           </div>
 
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading || loadingRosters}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-xs shadow-blue-600/25 transition-all hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <RefreshCw
-              className={['h-4 w-4', loading || loadingRosters ? 'animate-spin' : ''].join(' ')}
-              aria-hidden="true"
-            />
-            <span>{loading || loadingRosters ? 'Loading...' : 'Refresh'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading || loadingRosters}
+              className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-4 text-sm font-semibold text-white shadow-xs shadow-blue-600/25 transition-all hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <RefreshCw
+                className={['h-4 w-4 shrink-0', loading || loadingRosters ? 'animate-spin' : ''].join(' ')}
+                aria-hidden="true"
+              />
+              <span>{loading || loadingRosters ? 'Loading...' : 'Refresh'}</span>
+            </button>
 
-          <Link
-            to={
-              selectedRosterId
-                ? `/roster-management?roster_id=${selectedRosterId}`
-                : '/roster-management'
-            }
-            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-sm font-semibold text-sky-800 transition-colors hover:bg-sky-100"
-          >
-            <span>Manage Rosters</span>
-            <ArrowRight className="h-4 w-4" aria-hidden="true" />
-          </Link>
+            {onOpenAiAnalysis && selectedRosterId ? (
+              <button
+                type="button"
+                onClick={onOpenAiAnalysis}
+                disabled={loading || loadingRosters}
+                className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 text-sm font-semibold text-indigo-800 transition-colors hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Sparkles className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+                <span>AI Explain Roster</span>
+              </button>
+            ) : null}
+
+            <Link
+              to={
+                selectedRosterId
+                  ? `/roster-management?roster_id=${selectedRosterId}`
+                  : '/roster-management'
+              }
+              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 text-sm font-semibold text-sky-800 transition-colors hover:bg-sky-100"
+            >
+              <span>Manage Rosters</span>
+              <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+            </Link>
+          </div>
         </div>
       </div>
     </section>

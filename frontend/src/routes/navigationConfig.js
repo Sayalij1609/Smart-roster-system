@@ -27,13 +27,12 @@ export const NAVIGATION_SECTIONS = [
     items: [
       {
         id: 'dashboard',
-        path: '/',
+        path: '/dashboard',
         label: 'Dashboard',
         title: 'Operations Dashboard',
         description:
           'Monitor monthly roster coverage, required staffing, and process breakdowns.',
         icon: LayoutDashboard,
-        end: true,
       },
       {
         id: 'roster-planning',

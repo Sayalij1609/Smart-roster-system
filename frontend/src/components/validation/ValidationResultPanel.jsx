@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -123,17 +123,26 @@ function ValidationResultPanel({ result }) {
   const [showOnlyIssueDays, setShowOnlyIssueDays] = useState(false);
   const [expandedDayDate, setExpandedDayDate] = useState(null);
   const [explanationsById, setExplanationsById] = useState({});
+  const [explainErrorsById, setExplainErrorsById] = useState({});
   const [explainingId, setExplainingId] = useState(null);
   const [explainError, setExplainError] = useState(null);
   const [runSummary, setRunSummary] = useState(null);
   const [explainingRun, setExplainingRun] = useState(false);
 
-  const handleExplainConflict = async (conflictId) => {
+  const handleExplainConflict = async (conflictId, { force = false } = {}) => {
     setInspectedConflictId(conflictId);
-    if (explanationsById[conflictId]) {
+    setExplainError(null);
+    setExplainErrorsById((prev) => {
+      if (!prev[conflictId]) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[conflictId];
+      return next;
+    });
+    if (!force && explanationsById[conflictId]) {
       return;
     }
-    setExplainError(null);
     setExplainingId(conflictId);
     try {
       const data = await explainConflict(conflictId);
@@ -142,6 +151,10 @@ function ValidationResultPanel({ result }) {
       const parsed = parseRosterApiError(err);
       if (!parsed.isCanceled) {
         setExplainError(parsed.message);
+        setExplainErrorsById((prev) => ({
+          ...prev,
+          [conflictId]: parsed.message,
+        }));
       }
     } finally {
       setExplainingId(null);
@@ -206,10 +219,6 @@ function ValidationResultPanel({ result }) {
     }
     return true;
   });
-
-  const inspectedConflict =
-    allConflicts.find((item) => item.conflict_id === inspectedConflictId) ||
-    null;
 
   const dailySummaryRows = result.daily_summary || [];
   const filteredDailySummary = showOnlyIssueDays
@@ -458,242 +467,297 @@ function ValidationResultPanel({ result }) {
                   const isError =
                     String(conflict.severity || '').toLowerCase() === 'error';
                   const isExpanded =
-                    inspectedConflictId === conflict.conflict_id;
+                    String(inspectedConflictId) ===
+                    String(conflict.conflict_id);
+                  const isExplainingThis =
+                    String(explainingId) === String(conflict.conflict_id);
+                  const exp = explanationsById[conflict.conflict_id];
+                  const rowExplainError =
+                    explainErrorsById[conflict.conflict_id];
 
                   return (
-                    <tr
-                      key={conflict.conflict_id}
-                      className="transition hover:bg-slate-50/70"
-                    >
-                      <td className="whitespace-nowrap px-4 py-3">
-                        {isError ? (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 font-semibold text-rose-700">
-                            <XCircle className="h-3 w-3" />
-                            <span>{conflict.severity}</span>
+                    <Fragment key={conflict.conflict_id}>
+                      <tr className="transition hover:bg-slate-50/70">
+                        <td className="whitespace-nowrap px-4 py-3">
+                          {isError ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 font-semibold text-rose-700">
+                              <XCircle className="h-3 w-3" />
+                              <span>{conflict.severity}</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-semibold text-amber-800">
+                              <AlertTriangle className="h-3 w-3" />
+                              <span>{conflict.severity}</span>
+                            </span>
+                          )}
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3 font-medium text-slate-800 tabular-nums">
+                          {conflict.conflict_date}
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3 font-medium text-slate-800">
+                          {conflict.conflict_type}
+                        </td>
+
+                        <td className="px-4 py-3 text-slate-600 tabular-nums">
+                          <div className="flex flex-wrap gap-1.5">
+                            {conflict.employee_id !== null && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                                Emp #{conflict.employee_id}
+                              </span>
+                            )}
+                            {conflict.process_id !== null && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                                Proc #{conflict.process_id}
+                              </span>
+                            )}
+                            {conflict.roster_entry_id !== null && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                                Entry #{conflict.roster_entry_id}
+                              </span>
+                            )}
+                            {conflict.brand_id !== null && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                                Brand #{conflict.brand_id}
+                              </span>
+                            )}
+                            {conflict.employee_id === null &&
+                              conflict.process_id === null &&
+                              conflict.roster_entry_id === null &&
+                              conflict.brand_id === null &&
+                              '—'}
+                          </div>
+                        </td>
+
+                        <td className="max-w-md px-4 py-3 text-slate-700">
+                          {conflict.description}
+                        </td>
+
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-medium text-slate-700">
+                            {conflict.resolution_status}
                           </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-semibold text-amber-800">
-                            <AlertTriangle className="h-3 w-3" />
-                            <span>{conflict.severity}</span>
-                          </span>
-                        )}
-                      </td>
+                        </td>
 
-                      <td className="whitespace-nowrap px-4 py-3 font-medium text-slate-800 tabular-nums">
-                        {conflict.conflict_date}
-                      </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isExplainingThis}
+                              onClick={() =>
+                                handleExplainConflict(conflict.conflict_id)
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 font-semibold text-blue-700 transition hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              {isExplainingThis ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3 w-3" />
+                              )}
+                              <span>
+                                {isExplainingThis ? 'Explaining...' : 'Explain'}
+                              </span>
+                            </button>
 
-                      <td className="whitespace-nowrap px-4 py-3 font-medium text-slate-800">
-                        {conflict.conflict_type}
-                      </td>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setInspectedConflictId((prev) =>
+                                  String(prev) === String(conflict.conflict_id)
+                                    ? null
+                                    : conflict.conflict_id
+                                )
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50"
+                            >
+                              <Eye className="h-3 w-3" />
+                              <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
 
-                      <td className="px-4 py-3 text-slate-600 tabular-nums">
-                        <div className="flex flex-wrap gap-1.5">
-                          {conflict.employee_id !== null && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5">
-                              Emp #{conflict.employee_id}
-                            </span>
-                          )}
-                          {conflict.process_id !== null && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5">
-                              Proc #{conflict.process_id}
-                            </span>
-                          )}
-                          {conflict.roster_entry_id !== null && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5">
-                              Entry #{conflict.roster_entry_id}
-                            </span>
-                          )}
-                          {conflict.brand_id !== null && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5">
-                              Brand #{conflict.brand_id}
-                            </span>
-                          )}
-                          {conflict.employee_id === null &&
-                            conflict.process_id === null &&
-                            conflict.roster_entry_id === null &&
-                            conflict.brand_id === null &&
-                            '—'}
-                        </div>
-                      </td>
+                      {isExpanded ? (
+                        <tr className="bg-slate-50/95">
+                          <td colSpan={7} className="px-5 py-4">
+                            <div className="space-y-3 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <h4 className="font-semibold text-slate-900">
+                                  Conflict Detail — #{conflict.conflict_id} (
+                                  {conflict.conflict_type})
+                                </h4>
+                                <div className="flex items-center gap-3">
+                                  {!exp && !isExplainingThis ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleExplainConflict(
+                                          conflict.conflict_id,
+                                          { force: true }
+                                        )
+                                      }
+                                      className="inline-flex cursor-pointer items-center gap-1 font-semibold text-indigo-600 hover:underline"
+                                    >
+                                      <Sparkles className="h-3.5 w-3.5" />
+                                      <span>Generate AI Explanation</span>
+                                    </button>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspectedConflictId(null)}
+                                    className="cursor-pointer font-semibold text-blue-600 hover:underline"
+                                  >
+                                    Close Detail
+                                  </button>
+                                </div>
+                              </div>
 
-                      <td className="max-w-md px-4 py-3 text-slate-700">
-                        {conflict.description}
-                      </td>
+                              {isExplainingThis ? (
+                                <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-white px-4 py-3 text-slate-600">
+                                  <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                                  <span>
+                                    Analyzing leave, availability, holiday, and
+                                    backup eligibility facts...
+                                  </span>
+                                </div>
+                              ) : rowExplainError ? (
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-rose-800">
+                                  <span>{rowExplainError}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleExplainConflict(
+                                        conflict.conflict_id,
+                                        { force: true }
+                                      )
+                                    }
+                                    className="cursor-pointer rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-900 hover:bg-rose-100"
+                                  >
+                                    Retry Explain
+                                  </button>
+                                </div>
+                              ) : exp ? (
+                                <div className="space-y-3 rounded-xl border border-blue-200/80 bg-white p-4 shadow-2xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="inline-flex items-center gap-1.5 font-bold text-slate-900">
+                                      <Lightbulb className="h-4 w-4 text-amber-500" />
+                                      Root-Cause Explanation &amp; Remediation
+                                      Advisor
+                                    </span>
+                                    <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 uppercase">
+                                      {exp.generation_mode === 'groq' ||
+                                      exp.generation_mode === 'gemini'
+                                        ? 'AI Advisor'
+                                        : 'Smart Diagnostics'}
+                                    </span>
+                                  </div>
 
-                      <td className="whitespace-nowrap px-4 py-3">
-                        <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 font-medium text-slate-700">
-                          {conflict.resolution_status}
-                        </span>
-                      </td>
+                                  {exp.ai_summary ? (
+                                    <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3.5 py-2.5">
+                                      <PlainAiNarrative text={exp.ai_summary} />
+                                    </div>
+                                  ) : null}
 
-                      <td className="whitespace-nowrap px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleExplainConflict(conflict.conflict_id)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 font-semibold text-blue-700 transition hover:bg-blue-100"
-                          >
-                            <Sparkles className="h-3 w-3" />
-                            <span>Explain</span>
-                          </button>
+                                  {exp.simple_explanation ? (
+                                    <div className="grid grid-cols-1 gap-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-3 text-xs sm:grid-cols-3">
+                                      <div>
+                                        <span className="block text-[10px] font-bold uppercase tracking-wide text-sky-900">
+                                          In Simple Words
+                                        </span>
+                                        <p className="mt-1 leading-relaxed text-slate-800">
+                                          {exp.simple_explanation.what_happened}
+                                        </p>
+                                      </div>
+                                      <div>
+                                        <span className="block text-[10px] font-bold uppercase tracking-wide text-amber-900">
+                                          Why It Matters
+                                        </span>
+                                        <p className="mt-1 leading-relaxed text-slate-700">
+                                          {exp.simple_explanation.why_it_matters}
+                                        </p>
+                                      </div>
+                                      <div>
+                                        <span className="block text-[10px] font-bold uppercase tracking-wide text-emerald-900">
+                                          What to Do Next
+                                        </span>
+                                        <p className="mt-1 leading-relaxed text-slate-800">
+                                          {exp.simple_explanation.what_to_do_next}
+                                        </p>
+                                      </div>
+                                    </div>
+                                  ) : null}
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setInspectedConflictId((prev) =>
-                                prev === conflict.conflict_id
-                                  ? null
-                                  : conflict.conflict_id
-                              )
-                            }
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 transition hover:bg-slate-50"
-                          >
-                            <Eye className="h-3 w-3" />
-                            <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
+                                  <p className="leading-relaxed text-slate-800">
+                                    {exp.root_cause_explanation}
+                                  </p>
+                                  <p className="text-slate-600">
+                                    {exp.impact_analysis}
+                                  </p>
+
+                                  <div>
+                                    <p className="text-[11px] font-bold text-slate-700 uppercase">
+                                      Recommended Actions
+                                    </p>
+                                    <ul className="mt-1 list-disc space-y-1 pl-4 text-slate-700">
+                                      {(exp.recommended_actions || []).map(
+                                        (act, idx) => (
+                                          <li key={`${conflict.conflict_id}-act-${idx}`}>
+                                            {act}
+                                          </li>
+                                        )
+                                      )}
+                                    </ul>
+                                  </div>
+
+                                  {(exp.backup_candidates || []).length > 0 ? (
+                                    <div>
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <p className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 uppercase">
+                                          <UserCheck className="h-3.5 w-3.5" />
+                                          Ready Eligible Backup Replacements
+                                        </p>
+                                        <Link
+                                          to={`/roster-management?roster_id=${result.roster_id}`}
+                                          className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 transition hover:bg-blue-100"
+                                        >
+                                          Open Roster Management to Apply Backup
+                                        </Link>
+                                      </div>
+                                      <div className="mt-1.5 flex flex-wrap gap-2">
+                                        {exp.backup_candidates.map((bk) => (
+                                          <span
+                                            key={bk.employee_id}
+                                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-900"
+                                          >
+                                            #{bk.fairness_rank} {bk.full_name} (
+                                            {bk.employee_code}) · Score{' '}
+                                            {bk.suitability_score}/100
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ) : null}
+
+                              <details className="rounded-lg border border-slate-200 bg-white p-2.5">
+                                <summary className="cursor-pointer font-medium text-slate-600">
+                                  Technical Conflict Record (JSON)
+                                </summary>
+                                <pre className="mt-2 overflow-x-auto text-slate-800">
+                                  {JSON.stringify(conflict, null, 2)}
+                                </pre>
+                              </details>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : null}
+                    </Fragment>
                   );
                 })}
               </tbody>
             </table>
-          </div>
-        )}
-
-        {inspectedConflict && (
-          <div className="space-y-4 border-t border-slate-200 bg-slate-50 px-5 py-4 text-xs">
-            <div className="flex items-center justify-between">
-              <h4 className="font-semibold text-slate-900">
-                Conflict Detail — #{inspectedConflict.conflict_id} (
-                {inspectedConflict.conflict_type})
-              </h4>
-              <div className="flex items-center gap-3">
-                {!explanationsById[inspectedConflict.conflict_id] ? (
-                  <button
-                    type="button"
-                    onClick={() => handleExplainConflict(inspectedConflict.conflict_id)}
-                    className="inline-flex cursor-pointer items-center gap-1 font-semibold text-indigo-600 hover:underline"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    <span>Generate AI Explanation</span>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => setInspectedConflictId(null)}
-                  className="cursor-pointer font-semibold text-blue-600 hover:underline"
-                >
-                  Close Detail
-                </button>
-              </div>
-            </div>
-
-            {explainingId === inspectedConflict.conflict_id ? (
-              <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-white px-4 py-3 text-slate-600">
-                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-                <span>Analyzing leave, availability, holiday, and backup eligibility facts...</span>
-              </div>
-            ) : explanationsById[inspectedConflict.conflict_id] ? (
-              (() => {
-                const exp = explanationsById[inspectedConflict.conflict_id];
-                return (
-                  <div className="space-y-3 rounded-xl border border-blue-200/80 bg-white p-4 shadow-2xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 font-bold text-slate-900">
-                        <Lightbulb className="h-4 w-4 text-amber-500" />
-                        Root-Cause Explanation &amp; Remediation Advisor
-                      </span>
-                      <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 uppercase">
-                        {exp.generation_mode === 'groq' ||
-                        exp.generation_mode === 'gemini'
-                          ? 'AI Advisor'
-                          : 'Smart Diagnostics'}
-                      </span>
-                    </div>
-
-                    {exp.ai_summary ? (
-                      <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-3.5 py-2.5">
-                        <PlainAiNarrative text={exp.ai_summary} />
-                      </div>
-                    ) : null}
-
-                    {exp.simple_explanation ? (
-                      <div className="grid grid-cols-1 gap-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-3 text-xs sm:grid-cols-3">
-                        <div>
-                          <span className="block text-[10px] font-bold uppercase tracking-wide text-sky-900">
-                            In Simple Words
-                          </span>
-                          <p className="mt-1 leading-relaxed text-slate-800">
-                            {exp.simple_explanation.what_happened}
-                          </p>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] font-bold uppercase tracking-wide text-amber-900">
-                            Why It Matters
-                          </span>
-                          <p className="mt-1 leading-relaxed text-slate-700">
-                            {exp.simple_explanation.why_it_matters}
-                          </p>
-                        </div>
-                        <div>
-                          <span className="block text-[10px] font-bold uppercase tracking-wide text-emerald-900">
-                            What to Do Next
-                          </span>
-                          <p className="mt-1 leading-relaxed text-slate-800">
-                            {exp.simple_explanation.what_to_do_next}
-                          </p>
-                        </div>
-                      </div>
-                    ) : null}
-
-                    <p className="leading-relaxed text-slate-800">{exp.root_cause_explanation}</p>
-                    <p className="text-slate-600">{exp.impact_analysis}</p>
-
-                    <div>
-                      <p className="font-bold text-slate-700 uppercase text-[11px]">Recommended Actions</p>
-                      <ul className="mt-1 list-disc space-y-1 pl-4 text-slate-700">
-                        {(exp.recommended_actions || []).map((act) => (
-                          <li key={act}>{act}</li>
-                        ))}
-                      </ul>
-                    </div>
-
-                    {(exp.backup_candidates || []).length > 0 ? (
-                      <div>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="flex items-center gap-1.5 font-bold text-emerald-800 uppercase text-[11px]">
-                            <UserCheck className="h-3.5 w-3.5" />
-                            Ready Eligible Backup Replacements
-                          </p>
-                          <Link
-                            to={`/roster-management?roster_id=${result.roster_id}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 transition hover:bg-blue-100"
-                          >
-                            Open Roster Management to Apply Backup
-                          </Link>
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap gap-2">
-                          {exp.backup_candidates.map((bk) => (
-                            <span
-                              key={bk.employee_id}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-900"
-                            >
-                              #{bk.fairness_rank} {bk.full_name} ({bk.employee_code}) · Score {bk.suitability_score}/100
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })()
-            ) : null}
-
-            <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-white p-3 text-slate-800">
-              {JSON.stringify(inspectedConflict, null, 2)}
-            </pre>
           </div>
         )}
       </section>

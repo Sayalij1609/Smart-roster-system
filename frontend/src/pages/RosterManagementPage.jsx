@@ -1084,219 +1084,258 @@ function RosterManagementPage({ initialRosterId = null }) {
               )}
             </div>
 
-            <div
-              className={`flex flex-col gap-2.5 border-t pt-3.5 xl:flex-row xl:items-center xl:justify-between ${
-                rosterData.roster_status === 'Draft'
-                  ? 'border-blue-200/70'
-                  : 'border-slate-200'
-              }`}
-            >
-              {/* Primary Scheduling & Workflow Actions */}
-              <div className="flex flex-wrap items-center gap-2">
-                {rosterData.roster_status === 'Draft' && (
-                  <>
-                    {rosterData.total_count === 0 && (
+            {(() => {
+              const hasWorkflowActions =
+                rosterData.roster_status === 'Draft' ||
+                rosterData.roster_status === 'Pending Pod Approval' ||
+                rosterData.roster_status === 'Pending Ops Approval' ||
+                rosterData.roster_status === 'Approved' ||
+                rosterData.roster_status === 'Published';
+
+              return (
+                <div
+                  className={`grid grid-cols-1 gap-3 border-t pt-3.5 lg:grid-cols-12 ${
+                    rosterData.roster_status === 'Draft'
+                      ? 'border-blue-200/70'
+                      : 'border-slate-200'
+                  }`}
+                >
+                  {hasWorkflowActions ? (
+                    <div className="rounded-xl border border-slate-200/90 bg-white/85 p-3 lg:col-span-5">
+                      <p className="mb-2 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                        Schedule &amp; Workflow
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {rosterData.roster_status === 'Draft' && (
+                          <>
+                            {rosterData.total_count === 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setIsPreviewModalOpen(true)}
+                                disabled={loading}
+                                className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-sky-200 bg-sky-50/70 px-3 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                <Sparkles className="h-3.5 w-3.5 text-sky-600" />
+                                <span>Auto-Generate</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={handleOpenAddModal}
+                              disabled={loading}
+                              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 text-xs font-semibold text-white shadow-2xs transition hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              <span>Add Entry</span>
+                            </button>
+
+                            <Link
+                              to={`/roster-validation?roster_id=${rosterData.roster_id}`}
+                              className="inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-white px-2.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50"
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5 text-indigo-600" />
+                              <span>Validate</span>
+                            </Link>
+
+                            <button
+                              type="button"
+                              onClick={() => setApprovalModalAction('submit')}
+                              disabled={loading}
+                              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-sky-300 bg-sky-50 px-2.5 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              <Send className="h-3.5 w-3.5 text-sky-600" />
+                              <span>Submit Approval</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setTransitionTargetStatus('Published')
+                              }
+                              disabled={loading}
+                              className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                              <span>Publish Roster</span>
+                            </button>
+                          </>
+                        )}
+
+                        {rosterData.roster_status === 'Pending Pod Approval' && (
+                          <button
+                            type="button"
+                            onClick={() => setApprovalModalAction('pod')}
+                            disabled={loading}
+                            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-sky-600 to-blue-600 px-3 text-xs font-semibold text-white shadow-2xs transition hover:from-sky-700 hover:to-blue-700 disabled:opacity-60"
+                          >
+                            <ClipboardCheck className="h-3.5 w-3.5" />
+                            <span>Pod Lead Review</span>
+                          </button>
+                        )}
+
+                        {rosterData.roster_status === 'Pending Ops Approval' && (
+                          <button
+                            type="button"
+                            onClick={() => setApprovalModalAction('ops')}
+                            disabled={loading}
+                            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-indigo-600 to-blue-600 px-3 text-xs font-semibold text-white shadow-2xs transition hover:from-indigo-700 hover:to-blue-700 disabled:opacity-60"
+                          >
+                            <ClipboardCheck className="h-3.5 w-3.5" />
+                            <span>Ops Manager Review</span>
+                          </button>
+                        )}
+
+                        {rosterData.roster_status === 'Approved' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTransitionTargetStatus('Published')
+                            }
+                            disabled={loading}
+                            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
+                          >
+                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                            <span>Publish Approved Roster</span>
+                          </button>
+                        )}
+
+                        {rosterData.roster_status === 'Published' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTransitionTargetStatus('Finalised')
+                            }
+                            disabled={loading}
+                            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 text-xs font-semibold text-white transition hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            <Lock className="h-3.5 w-3.5" />
+                            <span>Finalise Roster</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* 2. AI & Planning Tools */}
+                  <div
+                    className={`rounded-xl border border-slate-200/90 bg-white/85 p-3 ${
+                      hasWorkflowActions ? 'lg:col-span-4' : 'lg:col-span-7'
+                    }`}
+                  >
+                    <p className="mb-2 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                      AI &amp; Planning Tools
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setIsPreviewModalOpen(true)}
+                        onClick={() => setIsAiAnalysisOpen(true)}
                         disabled={loading}
-                        className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-sky-200 bg-white px-3.5 text-xs font-semibold text-sky-800 transition hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-60"
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        <Sparkles className="h-4 w-4 text-sky-600" />
-                        <span>Auto-Generate Roster</span>
+                        <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+                        <span>AI Analysis</span>
                       </button>
-                    )}
 
-                    <button
-                      type="button"
-                      onClick={handleOpenAddModal}
-                      disabled={loading}
-                      className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 text-xs font-semibold text-white shadow-2xs transition hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <Plus className="h-4 w-4" />
-                      <span>Add Entry</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsBackupModalOpen(true)}
+                        disabled={loading}
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 bg-white px-2.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <UserCheck className="h-3.5 w-3.5 text-blue-600" />
+                        <span>Find Backups</span>
+                      </button>
 
-                    <Link
-                      to={`/roster-validation?roster_id=${rosterData.roster_id}`}
-                      className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-white px-3 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50"
-                    >
-                      <ShieldCheck className="h-4 w-4 text-indigo-600" />
-                      <span>Validate</span>
-                    </Link>
+                      <button
+                        type="button"
+                        onClick={() => setIsCompareModalOpen(true)}
+                        disabled={loading}
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-white px-2.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <ArrowLeftRight className="h-3.5 w-3.5 text-indigo-600" />
+                        <span>Compare Plans</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setApprovalModalAction('submit')}
-                      disabled={loading}
-                      className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-sky-300 bg-sky-50 px-3 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <Send className="h-3.5 w-3.5 text-sky-600" />
-                      <span>Submit Approval</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsEquityModalOpen(true)}
+                        disabled={loading}
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-200 bg-white px-2.5 text-xs font-semibold text-cyan-800 transition hover:bg-cyan-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <Scale className="h-3.5 w-3.5 text-cyan-600" />
+                        <span>Equity Report</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setTransitionTargetStatus('Published')}
-                      disabled={loading}
-                      className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                      <span>Publish Roster</span>
-                    </button>
-                  </>
-                )}
+                      <Link
+                        to={`/audit-history?roster_id=${rosterData.roster_id}`}
+                        className="inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
+                      >
+                        <History className="h-3.5 w-3.5 text-slate-500" />
+                        <span>Audit Log</span>
+                      </Link>
+                    </div>
+                  </div>
 
-                {rosterData.roster_status === 'Pending Pod Approval' && (
-                  <button
-                    type="button"
-                    onClick={() => setApprovalModalAction('pod')}
-                    disabled={loading}
-                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-sky-600 to-blue-600 px-3.5 text-xs font-semibold text-white shadow-2xs transition hover:from-sky-700 hover:to-blue-700 disabled:opacity-60"
+                  {/* 3. Export & Share */}
+                  <div
+                    className={`rounded-xl border border-slate-200/90 bg-white/85 p-3 ${
+                      hasWorkflowActions ? 'lg:col-span-3' : 'lg:col-span-5'
+                    }`}
                   >
-                    <ClipboardCheck className="h-4 w-4" />
-                    <span>Pod Lead Review</span>
-                  </button>
-                )}
+                    <p className="mb-2 text-[10px] font-bold tracking-wider text-slate-500 uppercase">
+                      Export &amp; Share
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleExportRoster('csv')}
+                        disabled={loading || Boolean(exportBusyFormat)}
+                        title="Download CSV (also compatible with Google Sheets File -> Import)"
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {exportBusyFormat === 'csv' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5 text-sky-600" />
+                        )}
+                        <span>CSV</span>
+                      </button>
 
-                {rosterData.roster_status === 'Pending Ops Approval' && (
-                  <button
-                    type="button"
-                    onClick={() => setApprovalModalAction('ops')}
-                    disabled={loading}
-                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-indigo-600 to-blue-600 px-3.5 text-xs font-semibold text-white shadow-2xs transition hover:from-indigo-700 hover:to-blue-700 disabled:opacity-60"
-                  >
-                    <ClipboardCheck className="h-4 w-4" />
-                    <span>Ops Manager Review</span>
-                  </button>
-                )}
+                      <button
+                        type="button"
+                        onClick={() => handleExportRoster('xlsx')}
+                        disabled={loading || Boolean(exportBusyFormat)}
+                        title="Download multi-sheet Excel (.xlsx) workbook with Entries, Process Summary, and Daily Coverage"
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-200 bg-white px-2.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {exportBusyFormat === 'xlsx' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                        ) : (
+                          <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+                        )}
+                        <span>Excel (.xlsx)</span>
+                      </button>
 
-                {rosterData.roster_status === 'Approved' && (
-                  <button
-                    type="button"
-                    onClick={() => setTransitionTargetStatus('Published')}
-                    disabled={loading}
-                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
-                  >
-                    <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                    <span>Publish Approved Roster</span>
-                  </button>
-                )}
-
-                {rosterData.roster_status === 'Published' && (
-                  <button
-                    type="button"
-                    onClick={() => setTransitionTargetStatus('Finalised')}
-                    disabled={loading}
-                    className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 text-xs font-semibold text-white transition hover:from-blue-700 hover:to-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <Lock className="h-4 w-4" />
-                    <span>Finalise Roster</span>
-                  </button>
-                )}
-              </div>
-
-              {/* Analysis, Planning Tools & Export Actions */}
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsAiAnalysisOpen(true)}
-                  disabled={loading}
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
-                  <span>AI Analysis</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsBackupModalOpen(true)}
-                  disabled={loading}
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 bg-white px-3 text-xs font-semibold text-blue-700 transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <UserCheck className="h-3.5 w-3.5 text-blue-600" />
-                  <span>Find Backups</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsCompareModalOpen(true)}
-                  disabled={loading}
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-white px-3 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <ArrowLeftRight className="h-3.5 w-3.5 text-indigo-600" />
-                  <span>Compare Plans</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setIsEquityModalOpen(true)}
-                  disabled={loading}
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-200 bg-white px-3 text-xs font-semibold text-cyan-800 transition hover:bg-cyan-50 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <Scale className="h-3.5 w-3.5 text-cyan-600" />
-                  <span>Equity Report</span>
-                </button>
-
-                <Link
-                  to={`/audit-history?roster_id=${rosterData.roster_id}`}
-                  className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
-                >
-                  <History className="h-4 w-4 text-slate-500" />
-                  <span>Audit Log</span>
-                </Link>
-
-                <span
-                  className="hidden h-5 w-px bg-slate-300/70 sm:inline-block"
-                  aria-hidden="true"
-                />
-
-                <button
-                  type="button"
-                  onClick={() => handleExportRoster('csv')}
-                  disabled={loading || Boolean(exportBusyFormat)}
-                  title="Download CSV (also compatible with Google Sheets File -> Import)"
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {exportBusyFormat === 'csv' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5 text-sky-600" />
-                  )}
-                  <span>CSV</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleExportRoster('xlsx')}
-                  disabled={loading || Boolean(exportBusyFormat)}
-                  title="Download multi-sheet Excel (.xlsx) workbook with Entries, Process Summary, and Daily Coverage"
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-200 bg-white px-3 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {exportBusyFormat === 'xlsx' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
-                  ) : (
-                    <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
-                  )}
-                  <span>Excel (.xlsx)</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleExportRoster('tsv')}
-                  disabled={loading || Boolean(exportBusyFormat)}
-                  title="Copy tab-separated rows for instant paste into Google Sheets"
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-teal-200 bg-white px-3 text-xs font-semibold text-teal-700 transition hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {exportBusyFormat === 'tsv' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5 text-teal-600" />
-                  )}
-                  <span>Copy Google Sheets</span>
-                </button>
-              </div>
-            </div>
+                      <button
+                        type="button"
+                        onClick={() => handleExportRoster('tsv')}
+                        disabled={loading || Boolean(exportBusyFormat)}
+                        title="Copy tab-separated rows for instant paste into Google Sheets"
+                        className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-teal-200 bg-white px-2.5 text-xs font-semibold text-teal-700 transition hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {exportBusyFormat === 'tsv' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5 text-teal-600" />
+                        )}
+                        <span>Copy Sheets</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </section>
 
           <RosterEntriesTable

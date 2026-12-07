@@ -3226,7 +3226,7 @@ def explain_roster_conflict(
                 "Smart Roster enforces one Working assignment per employee per day."
             )
             actions.append("Reassign one of the overlapping shifts to an alternate team member.")
-        elif "UNDERSTAFFED" in ct_upper or "SHORTAGE" in ct_upper:
+        elif "UNDERSTAFFED" in ct_upper or "SHORTAGE" in ct_upper or "INSUFFICIENT" in ct_upper:
             root_cause = (
                 f"{proc_label} on {conflict_date.isoformat()} ({evidence['weekday_name']}) has fewer valid "
                 f"Working employees than required by process_day_rules. Original validator note: {c_row['description']}"
@@ -3290,7 +3290,7 @@ def explain_roster_conflict(
         elif "DOUBLE" in ct_upper or "DUPLICATE" in ct_upper:
             simple_what = f"{emp_label} is scheduled for more than one working shift on {conflict_date.isoformat()}."
             simple_next = f"Keep only one shift for {emp_label} on that day and move the extra shift to someone else. {backup_suggestion}"
-        elif "UNDERSTAFFED" in ct_upper or "SHORTAGE" in ct_upper:
+        elif "UNDERSTAFFED" in ct_upper or "SHORTAGE" in ct_upper or "INSUFFICIENT" in ct_upper:
             simple_what = f"{proc_label} does not have enough people working on {conflict_date.isoformat()} ({evidence['weekday_name']}) to meet the daily minimum."
             simple_next = backup_suggestion
         else:

@@ -8,15 +8,18 @@ load_dotenv()
 
 
 def _resolve_database_url() -> str:
-    raw_url = (os.getenv("DATABASE_URL") or "").strip()
+    raw_url = (os.getenv("DATABASE_URL") or "").strip().strip("'\"")
     if not raw_url:
         raise RuntimeError(
             "DATABASE_URL environment variable is not set. "
             "Configure DATABASE_URL in backend/.env (see backend/.env.example)."
         )
-    # Render/Railway sometimes provide postgres:// URIs which SQLAlchemy 2.0 rejects.
+    # Render/Neon provide postgres:// or postgresql:// URIs; force psycopg2 explicitly
+    # because SQLAlchemy 2.1+ defaults bare postgresql:// to psycopg (v3).
     if raw_url.startswith("postgres://"):
-        return "postgresql://" + raw_url[len("postgres://") :]
+        return "postgresql+psycopg2://" + raw_url[len("postgres://") :]
+    if raw_url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + raw_url[len("postgresql://") :]
     return raw_url
 
 

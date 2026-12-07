@@ -55,9 +55,17 @@ function PublicHolidaysTab() {
         </div>
       </div>
 
-      {subView === 'dates' ? <HolidayDatesSection /> : null}
+      {subView === 'dates' ? (
+        <HolidayDatesSection
+          onOpenCalendars={() => setSubView('calendars')}
+        />
+      ) : null}
       {subView === 'calendars' ? <HolidayCalendarsSection /> : null}
-      {subView === 'brands' ? <HolidayBrandLinksSection /> : null}
+      {subView === 'brands' ? (
+        <HolidayBrandLinksSection
+          onOpenCalendars={() => setSubView('calendars')}
+        />
+      ) : null}
     </div>
   );
 }

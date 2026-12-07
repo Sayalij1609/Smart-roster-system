@@ -17,6 +17,7 @@ import MasterListSection from '../master/MasterListSection';
 import MasterModalShell from '../master/MasterModalShell';
 import MasterRowActions from '../master/MasterRowActions';
 import MasterStatusBadge from '../master/MasterStatusBadge';
+import HolidayCalendarSelect from './HolidayCalendarSelect';
 
 const PAGE_SIZE = 15;
 
@@ -24,6 +25,10 @@ function BrandCalendarLinkFormModal({
   mode,
   record,
   calendars,
+  calendarsLoading,
+  calendarsError,
+  onCalendarCreated,
+  onOpenCalendars,
   brands,
   busy,
   errorMessage,
@@ -93,11 +98,6 @@ function BrandCalendarLinkFormModal({
     }
   };
 
-  const selectableCalendars = calendars.filter(
-    (c) =>
-      String(c.status).toLowerCase() === 'active' ||
-      String(c.calendar_id) === formValues.calendar_id
-  );
   const selectableBrands = brands.filter(
     (b) =>
       String(b.status).toLowerCase() === 'active' ||
@@ -159,28 +159,20 @@ function BrandCalendarLinkFormModal({
             </select>
           </div>
 
-          <div>
-            <label
-              htmlFor="hcb-calendar"
-              className="mb-1.5 block text-xs font-semibold tracking-wide text-slate-700 uppercase"
-            >
-              Holiday Calendar <span className="text-rose-600">*</span>
-            </label>
-            <select
-              id="hcb-calendar"
-              required
-              value={formValues.calendar_id}
-              onChange={(e) => handleFieldChange('calendar_id', e.target.value)}
-              className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-blue-600 focus:ring-2 focus:ring-blue-100 focus:outline-none"
-            >
-              <option value="">Select Calendar...</option>
-              {selectableCalendars.map((c) => (
-                <option key={c.calendar_id} value={String(c.calendar_id)}>
-                  {c.calendar_name}
-                </option>
-              ))}
-            </select>
-          </div>
+          <HolidayCalendarSelect
+            id="hcb-calendar"
+            value={formValues.calendar_id}
+            onChange={(nextCalendarId) =>
+              handleFieldChange('calendar_id', nextCalendarId)
+            }
+            calendars={calendars}
+            loading={calendarsLoading}
+            error={calendarsError}
+            disabled={busy}
+            onlyActive
+            onCalendarCreated={onCalendarCreated}
+            onOpenCalendars={onOpenCalendars}
+          />
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -222,7 +214,7 @@ function BrandCalendarLinkFormModal({
   );
 }
 
-function HolidayBrandLinksSection({ onDataChanged }) {
+function HolidayBrandLinksSection({ onDataChanged, onOpenCalendars = null }) {
   const [calendarFilter, setCalendarFilter] = useState('');
   const [brandFilter, setBrandFilter] = useState('');
   const [activeOnFilter, setActiveOnFilter] = useState('');
@@ -275,6 +267,28 @@ function HolidayBrandLinksSection({ onDataChanged }) {
         feedback={actions.feedback}
         onDismiss={actions.clearFeedback}
       />
+
+      {!calendarsQuery.loading &&
+      !calendarsQuery.error &&
+      calendarsQuery.items.length === 0 ? (
+        <div className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <span className="font-semibold">No Holiday Calendars yet:</span>{' '}
+            create a calendar first (or click{' '}
+            <span className="font-semibold">+ New Calendar</span> inside Assign
+            Calendar) before linking a brand.
+          </div>
+          {onOpenCalendars ? (
+            <button
+              type="button"
+              onClick={onOpenCalendars}
+              className="shrink-0 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+            >
+              Go to Holiday Calendars
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <MasterListSection
         title="Brand Calendar Assignments"
@@ -412,6 +426,17 @@ function HolidayBrandLinksSection({ onDataChanged }) {
           mode={actions.formModal.mode}
           record={actions.formModal.record}
           calendars={calendarsQuery.items}
+          calendarsLoading={calendarsQuery.loading}
+          calendarsError={calendarsQuery.error}
+          onCalendarCreated={() => calendarsQuery.reload()}
+          onOpenCalendars={
+            onOpenCalendars
+              ? () => {
+                  actions.closeFormModal();
+                  onOpenCalendars();
+                }
+              : null
+          }
           brands={brandsQuery.items}
           busy={actions.formBusy}
           errorMessage={actions.formError}

@@ -137,7 +137,8 @@ class Phase8EndToEndReadinessTests(unittest.TestCase):
             os.environ, {"DATABASE_URL": "postgres://user:pass@host:5432/db"}
         ):
             self.assertEqual(
-                _resolve_database_url(), "postgresql://user:pass@host:5432/db"
+                _resolve_database_url(),
+                "postgresql+psycopg2://user:pass@host:5432/db",
             )
 
         with patch.dict(os.environ, {"DATABASE_URL": "   "}):

@@ -583,12 +583,17 @@ export function parseRosterApiError(error, options = {}) {
   }
 
   if (!error?.response) {
+    const isTimeout =
+      error?.code === 'ECONNABORTED' ||
+      error?.code === 'ETIMEDOUT' ||
+      String(error?.message || '').toLowerCase().includes('timeout');
     return {
       isCanceled: false,
       status: null,
-      kind: 'network',
-      message:
-        'Unable to reach the FastAPI backend. Confirm the backend server is running and reachable.',
+      kind: isTimeout ? 'timeout' : 'network',
+      message: isTimeout
+        ? 'The request timed out while waiting for the FastAPI backend (the server may be waking up from sleep). Please click retry or wait a few seconds.'
+        : 'Unable to reach the FastAPI backend. Confirm the backend server is running and reachable.',
     };
   }
 

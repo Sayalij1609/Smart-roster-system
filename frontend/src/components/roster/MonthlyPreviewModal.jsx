@@ -53,6 +53,7 @@ function MonthlyPreviewModal({ roster, initialStrategy = null, onClose, onGenera
   const [changedBy, setChangedBy] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const saveControllerRef = useRef(null);
 
   useEffect(() => {
@@ -64,7 +65,7 @@ function MonthlyPreviewModal({ roster, initialStrategy = null, onClose, onGenera
   }, []);
 
   const activePreviewKey = roster?.roster_id
-    ? `${roster.roster_id}:${weeklyOffMode}:${weeklyOffsPerWeek}:${usePreferences}`
+    ? `${roster.roster_id}:${weeklyOffMode}:${weeklyOffsPerWeek}:${usePreferences}:${retryNonce}`
     : null;
 
   useEffect(() => {
@@ -382,15 +383,24 @@ function MonthlyPreviewModal({ roster, initialStrategy = null, onClose, onGenera
         ) : error ? (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3.5 text-sm text-rose-800"
+            className="flex flex-col gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3.5 text-sm text-rose-800 sm:flex-row sm:items-center sm:justify-between"
           >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-            <div>
-              <p className="font-semibold text-rose-900">
-                Preview not available
-              </p>
-              <p className="mt-0.5 leading-relaxed">{error.message}</p>
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+              <div>
+                <p className="font-semibold text-rose-900">
+                  Preview not available
+                </p>
+                <p className="mt-0.5 leading-relaxed">{error.message}</p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setRetryNonce((prev) => prev + 1)}
+              className="shrink-0 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-900 transition hover:bg-rose-100"
+            >
+              Retry Preview
+            </button>
           </div>
         ) : preview ? (
           <div className="space-y-4">

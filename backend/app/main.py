@@ -91,6 +91,7 @@ app.include_router(process_rules_router)
 
 
 @app.get("/")
+@app.head("/", include_in_schema=False)
 def home():
     return {
         "message": "Smart Roster Backend is running"

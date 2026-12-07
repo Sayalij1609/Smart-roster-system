@@ -108,8 +108,301 @@ def _to_postgres_weekday(target_date: date) -> int:
     return (target_date.weekday() + 1) % 7
 
 
+def _get_active_monthly_snapshot(
+    db: Session,
+    *,
+    target_date: date | None = None,
+    roster_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Return active per-month read-only snapshot cached on db.info when scope matches."""
+    session_info = getattr(db, "info", None)
+    if not isinstance(session_info, dict):
+        return None
+    snapshot = session_info.get("_roster_monthly_snapshot")
+    if not isinstance(snapshot, dict):
+        return None
+    if target_date is not None and (
+        target_date.year != snapshot["year"] or target_date.month != snapshot["month"]
+    ):
+        return None
+    if roster_id is not None and roster_id != snapshot["resolved_roster_id"]:
+        return None
+    return snapshot
+
+
+def _build_monthly_snapshot(
+    db: Session,
+    *,
+    month: int,
+    year: int,
+    resolved_roster_id: int,
+) -> dict[str, Any]:
+    """Preload all read-only monthly inputs in ~11 batched queries instead of N+1 loops."""
+    _, total_days = calendar.monthrange(year, month)
+    month_start = date(year, month, 1)
+    month_end = date(year, month, total_days)
+
+    process_rows = (
+        db.execute(
+            text(
+                """
+                SELECT process_id, brand_id, process_code, process_name, status
+                FROM processes
+                ORDER BY process_id ASC
+                """
+            )
+        )
+        .mappings()
+        .all()
+    )
+    processes = [dict(r) for r in process_rows]
+    process_by_id = {int(r["process_id"]): r for r in processes}
+
+    rule_rows = (
+        db.execute(
+            text(
+                """
+                SELECT rule_id, process_id, operating_type, effective_from, effective_to
+                FROM process_rules
+                WHERE effective_from <= :month_end
+                  AND (effective_to IS NULL OR effective_to >= :month_start)
+                ORDER BY effective_from DESC, (effective_to IS NULL) ASC, rule_id DESC
+                """
+            ),
+            {"month_start": month_start, "month_end": month_end},
+        )
+        .mappings()
+        .all()
+    )
+    rules_by_process_id: dict[int, list[dict[str, Any]]] = {}
+    rule_ids: list[int] = []
+    for r in rule_rows:
+        row_dict = dict(r)
+        rule_ids.append(int(row_dict["rule_id"]))
+        rules_by_process_id.setdefault(int(row_dict["process_id"]), []).append(row_dict)
+
+    day_rules_by_rule_day: dict[tuple[int, int], dict[str, Any]] = {}
+    if rule_ids:
+        day_rule_query = text(
+            """
+            SELECT day_rule_id, rule_id, day_of_week, is_operational, minimum_staff
+            FROM process_day_rules
+            WHERE rule_id IN :rule_ids
+            """
+        ).bindparams(bindparam("rule_ids", expanding=True))
+        for r in db.execute(day_rule_query, {"rule_ids": rule_ids}).mappings().all():
+            row_dict = dict(r)
+            day_rules_by_rule_day[
+                (int(row_dict["rule_id"]), int(row_dict["day_of_week"]))
+            ] = row_dict
+
+    holiday_rows = (
+        db.execute(
+            text(
+                """
+                SELECT hcb.brand_id, ph.holiday_date, ph.holiday_name,
+                       hcb.effective_from, hcb.effective_to
+                FROM holiday_calendar_brands hcb
+                INNER JOIN holiday_calendars hc
+                    ON hc.calendar_id = hcb.calendar_id
+                INNER JOIN public_holidays ph
+                    ON ph.calendar_id = hc.calendar_id
+                WHERE LOWER(TRIM(COALESCE(hc.status, 'Active'))) = 'active'
+                  AND hcb.effective_from <= :month_end
+                  AND (hcb.effective_to IS NULL OR hcb.effective_to >= :month_start)
+                  AND ph.holiday_date >= :month_start
+                  AND ph.holiday_date <= :month_end
+                ORDER BY hcb.effective_from DESC, (hcb.effective_to IS NULL) ASC, hcb.id DESC
+                """
+            ),
+            {"month_start": month_start, "month_end": month_end},
+        )
+        .mappings()
+        .all()
+    )
+    holiday_rows_by_brand_date: dict[tuple[int, date], list[dict[str, Any]]] = {}
+    for r in holiday_rows:
+        row_dict = dict(r)
+        holiday_rows_by_brand_date.setdefault(
+            (int(row_dict["brand_id"]), row_dict["holiday_date"]), []
+        ).append(row_dict)
+
+    employees = [
+        dict(r)
+        for r in db.execute(
+            text(
+                """
+                SELECT employee_id, employee_code, full_name, status
+                FROM employees
+                ORDER BY employee_id ASC
+                """
+            )
+        )
+        .mappings()
+        .all()
+    ]
+
+    assignment_rows = (
+        db.execute(
+            text(
+                """
+                SELECT assignment_id, employee_id, brand_id, process_id,
+                       start_date, end_date, status
+                FROM employee_assignments
+                ORDER BY start_date DESC, (end_date IS NULL) ASC, assignment_id DESC
+                """
+            )
+        )
+        .mappings()
+        .all()
+    )
+    assignments_by_proc_brand_emp: dict[tuple[int, int], dict[int, list[dict[str, Any]]]] = {}
+    for r in assignment_rows:
+        row_dict = dict(r)
+        proc_brand_key = (int(row_dict["process_id"]), int(row_dict["brand_id"]))
+        emp_map = assignments_by_proc_brand_emp.setdefault(proc_brand_key, {})
+        emp_map.setdefault(int(row_dict["employee_id"]), []).append(row_dict)
+
+    availability_rows = (
+        db.execute(
+            text(
+                """
+                SELECT employee_id, day_of_week, availability_type,
+                       effective_from, effective_to
+                FROM employee_availability
+                WHERE effective_from <= :month_end
+                  AND (effective_to IS NULL OR effective_to >= :month_start)
+                ORDER BY employee_id ASC,
+                         effective_from DESC,
+                         (effective_to IS NULL) ASC,
+                         availability_id DESC
+                """
+            ),
+            {"month_start": month_start, "month_end": month_end},
+        )
+        .mappings()
+        .all()
+    )
+    availability_rows_by_dow: dict[int, list[dict[str, Any]]] = {}
+    for r in availability_rows:
+        row_dict = dict(r)
+        availability_rows_by_dow.setdefault(int(row_dict["day_of_week"]), []).append(
+            row_dict
+        )
+
+    approved_leaves = [
+        (int(r["employee_id"]), r["start_date"], r["end_date"])
+        for r in db.execute(
+            text(
+                """
+                SELECT employee_id, start_date, end_date
+                FROM leaves
+                WHERE LOWER(TRIM(COALESCE(status, ''))) = 'approved'
+                  AND start_date <= :month_end
+                  AND end_date >= :month_start
+                """
+            ),
+            {"month_start": month_start, "month_end": month_end},
+        )
+        .mappings()
+        .all()
+    ]
+
+    approved_comp_offs_by_date: dict[date, set[int]] = {}
+    for r in (
+        db.execute(
+            text(
+                """
+                SELECT employee_id, off_date
+                FROM comp_offs
+                WHERE LOWER(TRIM(COALESCE(status, ''))) = 'approved'
+                  AND off_date IS NOT NULL
+                  AND off_date >= :month_start
+                  AND off_date <= :month_end
+                """
+            ),
+            {"month_start": month_start, "month_end": month_end},
+        )
+        .mappings()
+        .all()
+    ):
+        approved_comp_offs_by_date.setdefault(r["off_date"], set()).add(
+            int(r["employee_id"])
+        )
+
+    prior_roster_rows = db.execute(
+        text(
+            """
+            SELECT DISTINCT ON (year, month) roster_id
+            FROM rosters
+            WHERE (year < :target_year OR (year = :target_year AND month < :target_month))
+              AND LOWER(TRIM(COALESCE(status, 'Draft'))) <> 'archived'
+            ORDER BY year ASC,
+                     month ASC,
+                     CASE LOWER(TRIM(COALESCE(status, 'Draft')))
+                         WHEN 'finalised' THEN 1
+                         WHEN 'published' THEN 2
+                         ELSE 3
+                     END ASC,
+                     version DESC,
+                     roster_id DESC
+            """
+        ),
+        {"target_year": year, "target_month": month},
+    ).scalars()
+    history_roster_ids = list(prior_roster_rows.all())
+    if resolved_roster_id not in history_roster_ids:
+        history_roster_ids.append(resolved_roster_id)
+
+    prior_working_rows: list[dict[str, Any]] = []
+    if history_roster_ids:
+        prior_query = text(
+            """
+            SELECT DISTINCT re.employee_id, re.roster_date, re.roster_id
+            FROM roster_entries re
+            INNER JOIN rosters r ON r.roster_id = re.roster_id
+            WHERE re.roster_id IN :roster_ids
+              AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
+              AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
+              AND re.roster_date <= :month_end
+            """
+        ).bindparams(bindparam("roster_ids", expanding=True))
+        prior_working_rows = [
+            dict(r)
+            for r in db.execute(
+                prior_query,
+                {"roster_ids": history_roster_ids, "month_end": month_end},
+            )
+            .mappings()
+            .all()
+        ]
+
+    return {
+        "month": month,
+        "year": year,
+        "resolved_roster_id": resolved_roster_id,
+        "processes": processes,
+        "process_by_id": process_by_id,
+        "rules_by_process_id": rules_by_process_id,
+        "day_rules_by_rule_day": day_rules_by_rule_day,
+        "holiday_rows_by_brand_date": holiday_rows_by_brand_date,
+        "employees": employees,
+        "assignments_by_proc_brand_emp": assignments_by_proc_brand_emp,
+        "availability_rows_by_dow": availability_rows_by_dow,
+        "approved_leaves": approved_leaves,
+        "approved_comp_offs_by_date": approved_comp_offs_by_date,
+        "prior_working_rows": prior_working_rows,
+    }
+
+
 def _get_process(db: Session, process_id: int) -> dict[str, Any]:
     """Fetch the target process record or raise ProcessNotFoundError."""
+    snapshot = _get_active_monthly_snapshot(db)
+    if snapshot is not None:
+        cached_proc = snapshot["process_by_id"].get(process_id)
+        if cached_proc is None:
+            raise ProcessNotFoundError(f"Process with ID {process_id} was not found.")
+        return dict(cached_proc)
     row = (
         db.execute(
             text(
@@ -146,6 +439,18 @@ def _resolve_target_roster_id(
       Draft, Published, and Finalised rosters matching roster_date's month and year
       may be inspected. Archived rosters are not permitted.
     """
+    snapshot = _get_active_monthly_snapshot(
+        db,
+        target_date=roster_date,
+        roster_id=roster_id,
+    )
+    if (
+        snapshot is not None
+        and check_mode == "allocation"
+        and (roster_id is None or roster_id == snapshot["resolved_roster_id"])
+    ):
+        return snapshot["resolved_roster_id"]
+
     if roster_id is not None:
         row = (
             db.execute(
@@ -293,28 +598,40 @@ def _get_process_operating_info(
             "message": f"Process is closed on {roster_date.isoformat()} (process status is not Active).",
         }
 
-    # Pick the most recent effective rule covering roster_date (preferring bounded overrides on tie).
-    rule_row = (
-        db.execute(
-            text(
-                """
-                SELECT rule_id, operating_type, effective_from, effective_to
-                FROM process_rules
-                WHERE process_id = :process_id
-                  AND effective_from <= :roster_date
-                  AND (effective_to IS NULL OR effective_to >= :roster_date)
-                ORDER BY effective_from DESC, (effective_to IS NULL) ASC, rule_id DESC
-                LIMIT 1
-                """
+    snapshot = _get_active_monthly_snapshot(db, target_date=roster_date)
+    if snapshot is not None:
+        rule_row = next(
+            (
+                r
+                for r in snapshot["rules_by_process_id"].get(int(process["process_id"]), [])
+                if r["effective_from"] <= roster_date
+                and (r["effective_to"] is None or r["effective_to"] >= roster_date)
             ),
-            {
-                "process_id": process["process_id"],
-                "roster_date": roster_date,
-            },
+            None,
         )
-        .mappings()
-        .first()
-    )
+    else:
+        # Pick the most recent effective rule covering roster_date (preferring bounded overrides on tie).
+        rule_row = (
+            db.execute(
+                text(
+                    """
+                    SELECT rule_id, operating_type, effective_from, effective_to
+                    FROM process_rules
+                    WHERE process_id = :process_id
+                      AND effective_from <= :roster_date
+                      AND (effective_to IS NULL OR effective_to >= :roster_date)
+                    ORDER BY effective_from DESC, (effective_to IS NULL) ASC, rule_id DESC
+                    LIMIT 1
+                    """
+                ),
+                {
+                    "process_id": process["process_id"],
+                    "roster_date": roster_date,
+                },
+            )
+            .mappings()
+            .first()
+        )
 
     if rule_row is None:
         return {
@@ -326,25 +643,28 @@ def _get_process_operating_info(
         }
 
     rule_id = int(rule_row["rule_id"])
-    day_rule_row = (
-        db.execute(
-            text(
-                """
-                SELECT day_rule_id, is_operational, minimum_staff
-                FROM process_day_rules
-                WHERE rule_id = :rule_id
-                  AND day_of_week = :day_of_week
-                LIMIT 1
-                """
-            ),
-            {
-                "rule_id": rule_id,
-                "day_of_week": pg_weekday,
-            },
+    if snapshot is not None:
+        day_rule_row = snapshot["day_rules_by_rule_day"].get((rule_id, pg_weekday))
+    else:
+        day_rule_row = (
+            db.execute(
+                text(
+                    """
+                    SELECT day_rule_id, is_operational, minimum_staff
+                    FROM process_day_rules
+                    WHERE rule_id = :rule_id
+                      AND day_of_week = :day_of_week
+                    LIMIT 1
+                    """
+                ),
+                {
+                    "rule_id": rule_id,
+                    "day_of_week": pg_weekday,
+                },
+            )
+            .mappings()
+            .first()
         )
-        .mappings()
-        .first()
-    )
 
     if day_rule_row is None:
         return {
@@ -392,33 +712,47 @@ def _get_public_holiday_info(
     Public holidays are reported for downstream modules and do not exclude
     employees from eligibility here.
     """
-    row = (
-        db.execute(
-            text(
-                """
-                SELECT ph.holiday_name
-                FROM holiday_calendar_brands hcb
-                INNER JOIN holiday_calendars hc
-                    ON hc.calendar_id = hcb.calendar_id
-                INNER JOIN public_holidays ph
-                    ON ph.calendar_id = hc.calendar_id
-                WHERE hcb.brand_id = :brand_id
-                  AND LOWER(TRIM(COALESCE(hc.status, 'Active'))) = 'active'
-                  AND hcb.effective_from <= :roster_date
-                  AND (hcb.effective_to IS NULL OR hcb.effective_to >= :roster_date)
-                  AND ph.holiday_date = :roster_date
-                ORDER BY hcb.effective_from DESC, (hcb.effective_to IS NULL) ASC, hcb.id DESC
-                LIMIT 1
-                """
+    snapshot = _get_active_monthly_snapshot(db, target_date=roster_date)
+    if snapshot is not None:
+        row = next(
+            (
+                r
+                for r in snapshot["holiday_rows_by_brand_date"].get(
+                    (int(brand_id), roster_date), []
+                )
+                if r["effective_from"] <= roster_date
+                and (r["effective_to"] is None or r["effective_to"] >= roster_date)
             ),
-            {
-                "brand_id": brand_id,
-                "roster_date": roster_date,
-            },
+            None,
         )
-        .mappings()
-        .first()
-    )
+    else:
+        row = (
+            db.execute(
+                text(
+                    """
+                    SELECT ph.holiday_name
+                    FROM holiday_calendar_brands hcb
+                    INNER JOIN holiday_calendars hc
+                        ON hc.calendar_id = hcb.calendar_id
+                    INNER JOIN public_holidays ph
+                        ON ph.calendar_id = hc.calendar_id
+                    WHERE hcb.brand_id = :brand_id
+                      AND LOWER(TRIM(COALESCE(hc.status, 'Active'))) = 'active'
+                      AND hcb.effective_from <= :roster_date
+                      AND (hcb.effective_to IS NULL OR hcb.effective_to >= :roster_date)
+                      AND ph.holiday_date = :roster_date
+                    ORDER BY hcb.effective_from DESC, (hcb.effective_to IS NULL) ASC, hcb.id DESC
+                    LIMIT 1
+                    """
+                ),
+                {
+                    "brand_id": brand_id,
+                    "roster_date": roster_date,
+                },
+            )
+            .mappings()
+            .first()
+        )
 
     if row is None:
         return {
@@ -434,6 +768,9 @@ def _get_public_holiday_info(
 
 def _get_all_employees(db: Session) -> list[dict[str, Any]]:
     """Fetch all employees ordered deterministically by employee_id."""
+    snapshot = _get_active_monthly_snapshot(db)
+    if snapshot is not None:
+        return [dict(row) for row in snapshot["employees"]]
     rows = (
         db.execute(
             text(
@@ -459,6 +796,16 @@ def _get_assignments_by_employee(
     Fetch assignments matching both process_id and its associated brand_id,
     grouped by employee_id.
     """
+    snapshot = _get_active_monthly_snapshot(db)
+    if snapshot is not None:
+        cached_map = snapshot["assignments_by_proc_brand_emp"].get(
+            (int(process_id), int(brand_id)), {}
+        )
+        return {
+            emp_id: [dict(item) for item in emp_rows]
+            for emp_id, emp_rows in cached_map.items()
+        }
+
     rows = (
         db.execute(
             text(
@@ -559,6 +906,18 @@ def _get_availability_by_employee(
     Fetch effective availability_type per employee for the requested weekday and date.
     If multiple effective records exist, the most recently effective record wins.
     """
+    snapshot = _get_active_monthly_snapshot(db, target_date=roster_date)
+    if snapshot is not None:
+        availability_map: dict[int, str] = {}
+        for row in snapshot["availability_rows_by_dow"].get(int(day_of_week), []):
+            if row["effective_from"] <= roster_date and (
+                row["effective_to"] is None or row["effective_to"] >= roster_date
+            ):
+                emp_id = row["employee_id"]
+                if emp_id not in availability_map:
+                    availability_map[emp_id] = row["availability_type"]
+        return availability_map
+
     rows = (
         db.execute(
             text(
@@ -596,6 +955,14 @@ def _get_approved_leave_employee_ids(db: Session, roster_date: date) -> set[int]
     Return employee IDs with an Approved leave covering roster_date.
     Pending, Rejected, and Cancelled leaves do not block scheduling.
     """
+    snapshot = _get_active_monthly_snapshot(db, target_date=roster_date)
+    if snapshot is not None:
+        return {
+            emp_id
+            for emp_id, start_date, end_date in snapshot["approved_leaves"]
+            if start_date <= roster_date <= end_date
+        }
+
     rows = db.execute(
         text(
             """
@@ -616,6 +983,10 @@ def _get_approved_comp_off_employee_ids(db: Session, roster_date: date) -> set[i
     Return employee IDs with an Approved comp-off scheduled on roster_date (off_date).
     Only off_date blocks scheduling; earned_date on other (or current) dates does not.
     """
+    snapshot = _get_active_monthly_snapshot(db, target_date=roster_date)
+    if snapshot is not None:
+        return set(snapshot["approved_comp_offs_by_date"].get(roster_date, ()))
+
     rows = db.execute(
         text(
             """
@@ -645,6 +1016,18 @@ def _get_working_roster_entries_by_employee(
     implementation, we assume at most one working assignment per employee per day.
     """
     if target_roster_id is None:
+        return {}
+
+    snapshot = _get_active_monthly_snapshot(
+        db,
+        target_date=roster_date,
+        roster_id=target_roster_id,
+    )
+    if (
+        snapshot is not None
+        and exclude_entry_id is None
+        and target_roster_id == snapshot["resolved_roster_id"]
+    ):
         return {}
 
     sql = """
@@ -1585,19 +1968,23 @@ def _get_operational_processes_for_date(
     Fetch all processes ordered by process_id and return those operational on
     parsed_date using Module 2 (get_required_staff).
     """
-    process_rows = (
-        db.execute(
-            text(
-                """
-                SELECT process_id, brand_id, process_code, process_name, status
-                FROM processes
-                ORDER BY process_id ASC
-                """
+    snapshot = _get_active_monthly_snapshot(db, target_date=parsed_date)
+    if snapshot is not None:
+        process_rows = snapshot["processes"]
+    else:
+        process_rows = (
+            db.execute(
+                text(
+                    """
+                    SELECT process_id, brand_id, process_code, process_name, status
+                    FROM processes
+                    ORDER BY process_id ASC
+                    """
+                )
             )
+            .mappings()
+            .all()
         )
-        .mappings()
-        .all()
-    )
 
     operational_processes: list[dict[str, Any]] = []
     for row in process_rows:
@@ -1723,55 +2110,67 @@ def _get_employee_workload_metrics(
       (employee_id, roster_date), and merged with optional in-memory preview
       allocation_history (also filtered to < parsed_date and deduplicated by date).
     """
-    prior_roster_rows = db.execute(
-        text(
-            """
-            SELECT DISTINCT ON (year, month) roster_id
-            FROM rosters
-            WHERE (year < :target_year OR (year = :target_year AND month < :target_month))
-              AND LOWER(TRIM(COALESCE(status, 'Draft'))) <> 'archived'
-            ORDER BY year ASC,
-                     month ASC,
-                     CASE LOWER(TRIM(COALESCE(status, 'Draft')))
-                         WHEN 'finalised' THEN 1
-                         WHEN 'published' THEN 2
-                         ELSE 3
-                     END ASC,
-                     version DESC,
-                     roster_id DESC
-            """
-        ),
-        {
-            "target_year": parsed_date.year,
-            "target_month": parsed_date.month,
-        },
-    ).scalars()
-
-    history_roster_ids = list(prior_roster_rows.all())
-    if target_roster_id is not None and target_roster_id not in history_roster_ids:
-        history_roster_ids.append(target_roster_id)
-
-    rows = []
-    if history_roster_ids:
-        query = text(
-            """
-            SELECT DISTINCT re.employee_id, re.roster_date, re.roster_id
-            FROM roster_entries re
-            INNER JOIN rosters r ON r.roster_id = re.roster_id
-            WHERE re.roster_id IN :roster_ids
-              AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
-              AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
-              AND re.roster_date < :roster_date
-            """
-        ).bindparams(bindparam("roster_ids", expanding=True))
-
-        rows = db.execute(
-            query,
+    snapshot = _get_active_monthly_snapshot(
+        db,
+        target_date=parsed_date,
+        roster_id=target_roster_id,
+    )
+    if snapshot is not None:
+        rows = [
+            r
+            for r in snapshot["prior_working_rows"]
+            if r["roster_date"] < parsed_date
+        ]
+    else:
+        prior_roster_rows = db.execute(
+            text(
+                """
+                SELECT DISTINCT ON (year, month) roster_id
+                FROM rosters
+                WHERE (year < :target_year OR (year = :target_year AND month < :target_month))
+                  AND LOWER(TRIM(COALESCE(status, 'Draft'))) <> 'archived'
+                ORDER BY year ASC,
+                         month ASC,
+                         CASE LOWER(TRIM(COALESCE(status, 'Draft')))
+                             WHEN 'finalised' THEN 1
+                             WHEN 'published' THEN 2
+                             ELSE 3
+                         END ASC,
+                         version DESC,
+                         roster_id DESC
+                """
+            ),
             {
-                "roster_ids": history_roster_ids,
-                "roster_date": parsed_date,
+                "target_year": parsed_date.year,
+                "target_month": parsed_date.month,
             },
-        ).mappings().all()
+        ).scalars()
+
+        history_roster_ids = list(prior_roster_rows.all())
+        if target_roster_id is not None and target_roster_id not in history_roster_ids:
+            history_roster_ids.append(target_roster_id)
+
+        rows = []
+        if history_roster_ids:
+            query = text(
+                """
+                SELECT DISTINCT re.employee_id, re.roster_date, re.roster_id
+                FROM roster_entries re
+                INNER JOIN rosters r ON r.roster_id = re.roster_id
+                WHERE re.roster_id IN :roster_ids
+                  AND LOWER(TRIM(COALESCE(re.schedule_status, ''))) = 'working'
+                  AND LOWER(TRIM(COALESCE(r.status, 'Draft'))) <> 'archived'
+                  AND re.roster_date < :roster_date
+                """
+            ).bindparams(bindparam("roster_ids", expanding=True))
+
+            rows = db.execute(
+                query,
+                {
+                    "roster_ids": history_roster_ids,
+                    "roster_date": parsed_date,
+                },
+            ).mappings().all()
 
     monthly_dates_by_emp: dict[int, set[date]] = {}
     prior_dates_by_emp: dict[int, set[date]] = {}
@@ -2491,85 +2890,105 @@ def generate_monthly_roster(
         total_assigned_staff = 0
         total_shortage = 0
 
-        for day in range(1, total_days + 1):
-            current_date = date(year, month, day)
-            if normalized_wo_mode == "strict_rules" and not use_preferences:
-                day_allocation = allocate_employees_for_date(
-                    db,
-                    current_date,
-                    roster_id=resolved_roster_id,
-                    allocation_history=allocation_history,
-                )
-                resting_ids = []
-                d_hits, d_checks = 0, 0
-            else:
-                day_allocation, resting_ids, d_hits, d_checks = _allocate_day_with_policies(
-                    db,
-                    current_date=current_date,
-                    resolved_roster_id=resolved_roster_id,
-                    allocation_history=allocation_history,
-                    weekly_off_mode=normalized_wo_mode,
-                    weekly_offs_per_week=weekly_offs_per_week,
-                    use_preferences=bool(use_preferences),
-                    prefs_map=prefs_map,
-                    weekend_worked_counts=weekend_worked_counts,
-                    iso_week_worked_counts=iso_week_worked_counts,
-                )
-            total_rotating_rest_days += len(resting_ids)
-            total_pref_hits += d_hits
-            total_pref_checks += d_checks
+        session_info = getattr(db, "info", None)
+        has_session_info = isinstance(session_info, dict)
+        prev_snapshot = (
+            session_info.get("_roster_monthly_snapshot") if has_session_info else None
+        )
+        if has_session_info:
+            session_info["_roster_monthly_snapshot"] = _build_monthly_snapshot(
+                db,
+                month=month,
+                year=year,
+                resolved_roster_id=resolved_roster_id,
+            )
 
-            raw_allocations = day_allocation.get("allocations", [])
-            day_summary = day_allocation.get("summary", {})
-            is_operational_day = len(raw_allocations) > 0
+        try:
+            for day in range(1, total_days + 1):
+                current_date = date(year, month, day)
+                if normalized_wo_mode == "strict_rules" and not use_preferences:
+                    day_allocation = allocate_employees_for_date(
+                        db,
+                        current_date,
+                        roster_id=resolved_roster_id,
+                        allocation_history=allocation_history,
+                    )
+                    resting_ids = []
+                    d_hits, d_checks = 0, 0
+                else:
+                    day_allocation, resting_ids, d_hits, d_checks = _allocate_day_with_policies(
+                        db,
+                        current_date=current_date,
+                        resolved_roster_id=resolved_roster_id,
+                        allocation_history=allocation_history,
+                        weekly_off_mode=normalized_wo_mode,
+                        weekly_offs_per_week=weekly_offs_per_week,
+                        use_preferences=bool(use_preferences),
+                        prefs_map=prefs_map,
+                        weekend_worked_counts=weekend_worked_counts,
+                        iso_week_worked_counts=iso_week_worked_counts,
+                    )
+                total_rotating_rest_days += len(resting_ids)
+                total_pref_hits += d_hits
+                total_pref_checks += d_checks
 
-            processes: list[dict[str, Any]] = []
-            for proc in raw_allocations:
-                proc_id = int(proc["process_id"])
-                distinct_operational_process_ids.add(proc_id)
-                processes.append(
+                raw_allocations = day_allocation.get("allocations", [])
+                day_summary = day_allocation.get("summary", {})
+                is_operational_day = len(raw_allocations) > 0
+
+                processes: list[dict[str, Any]] = []
+                for proc in raw_allocations:
+                    proc_id = int(proc["process_id"])
+                    distinct_operational_process_ids.add(proc_id)
+                    processes.append(
+                        {
+                            "process_id": proc_id,
+                            "process_name": proc.get("process_name"),
+                            "required_staff": int(proc["required_staff"]),
+                            "assigned_staff": int(proc["assigned_staff"]),
+                            "shortage": int(proc["shortage"]),
+                            "assigned_employees": list(proc.get("assigned_employees", [])),
+                        }
+                    )
+
+                if is_operational_day:
+                    total_operational_days += 1
+                    total_process_days += len(processes)
+                    day_required = int(day_summary.get("total_required_staff", 0))
+                    day_assigned = int(day_summary.get("total_assigned_staff", 0))
+                    day_shortage = int(day_summary.get("total_shortage", 0))
+                else:
+                    day_required = 0
+                    day_assigned = 0
+                    day_shortage = 0
+
+                total_required_staff += day_required
+                total_assigned_staff += day_assigned
+                total_shortage += day_shortage
+
+                daily_rosters.append(
                     {
-                        "process_id": proc_id,
-                        "process_name": proc.get("process_name"),
-                        "required_staff": int(proc["required_staff"]),
-                        "assigned_staff": int(proc["assigned_staff"]),
-                        "shortage": int(proc["shortage"]),
-                        "assigned_employees": list(proc.get("assigned_employees", [])),
+                        "date": current_date.isoformat(),
+                        "is_operational_day": is_operational_day,
+                        "total_required_staff": day_required,
+                        "total_assigned_staff": day_assigned,
+                        "total_shortage": day_shortage,
+                        "rotating_rest_employee_ids": resting_ids,
+                        "processes": processes,
                     }
                 )
 
-            if is_operational_day:
-                total_operational_days += 1
-                total_process_days += len(processes)
-                day_required = int(day_summary.get("total_required_staff", 0))
-                day_assigned = int(day_summary.get("total_assigned_staff", 0))
-                day_shortage = int(day_summary.get("total_shortage", 0))
-            else:
-                day_required = 0
-                day_assigned = 0
-                day_shortage = 0
-
-            total_required_staff += day_required
-            total_assigned_staff += day_assigned
-            total_shortage += day_shortage
-
-            daily_rosters.append(
-                {
-                    "date": current_date.isoformat(),
-                    "is_operational_day": is_operational_day,
-                    "total_required_staff": day_required,
-                    "total_assigned_staff": day_assigned,
-                    "total_shortage": day_shortage,
-                    "rotating_rest_employee_ids": resting_ids,
-                    "processes": processes,
-                }
-            )
-
-            _update_allocation_history(
-                allocation_history,
-                current_date,
-                day_allocation,
-            )
+                _update_allocation_history(
+                    allocation_history,
+                    current_date,
+                    day_allocation,
+                )
+        finally:
+            if has_session_info:
+                if prev_snapshot is None:
+                    session_info.pop("_roster_monthly_snapshot", None)
+                else:
+                    session_info["_roster_monthly_snapshot"] = prev_snapshot
 
         emp_shift_totals = [
             sum(

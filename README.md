@@ -7,13 +7,15 @@ Full-stack workforce scheduling, automated roster generation, validation, approv
 ## Table of Contents
 
 1. [System Overview & Implemented Modules](#system-overview--implemented-modules)
-2. [Complete System Architecture](#complete-system-architecture)
-3. [Scheduling & Roster Generation Algorithm](#scheduling--roster-generation-algorithm)
-4. [Local Setup & Startup Instructions](#local-setup--startup-instructions)
-5. [Verification Commands](#verification-commands)
-6. [Deployment Guide (Render / Railway + Vercel)](#deployment-guide-render--railway--vercel)
-7. [Security Notes & Scope](#security-notes--scope)
-8. [Tell Us How You Think](#8-tell-us-how-you-think)
+2. [Project Structure](#project-structure)
+3. [Complete System Architecture & Entity-Relationship Model](#complete-system-architecture--entity-relationship-model)
+4. [Scheduling & Roster Generation Algorithm](#scheduling--roster-generation-algorithm)
+5. [Database Generation & Schema Initialization](#database-generation--schema-initialization)
+6. [Local Setup & Startup Instructions](#local-setup--startup-instructions)
+7. [Verification Commands](#verification-commands)
+8. [Deployment Guide (Render / Railway + Vercel)](#deployment-guide-render--railway--vercel)
+9. [Security Notes & Scope](#security-notes--scope)
+10. [Tell Us How You Think](#8-tell-us-how-you-think)
 
 ---
 
@@ -31,7 +33,51 @@ Full-stack workforce scheduling, automated roster generation, validation, approv
 
 ---
 
-## Complete System Architecture
+## Project Structure
+
+```text
+smart-roster-system/
+├── README.md
+├── backend/
+│   ├── app/
+│   │   ├── database.py                 # SQLAlchemy engine & session setup
+│   │   ├── main.py                     # FastAPI app, CORS, router mounting & startup checks
+│   │   ├── routes/                     # REST endpoints (master, operational, roster, enhancements)
+│   │   ├── services/                   # Scheduling engine, validation, master/op logic & extended schema
+│   │   └── utils/                      # Export serializers (CSV, TSV, multi-sheet .xlsx)
+│   ├── database/
+│   │   └── schema.sql                  # Idempotent 21-table PostgreSQL DDL
+│   ├── tests/                          # Unit & integration test suites
+│   ├── init_db.py                      # One-command DB schema initializer (--seed supported)
+│   ├── requirements.txt
+│   └── .env.example
+└── frontend/
+    ├── src/
+    │   ├── components/
+    │   │   ├── common/                 # Shared plain-language AI narrative helpers
+    │   │   ├── dashboard/              # KPI cards, controls & daily/process breakdown tables
+    │   │   ├── home/                   # Beginner guide, capabilities & algorithm flow diagram
+    │   │   ├── master/                 # Shared master-data modal & list components
+    │   │   ├── operational/            # Availability, preferences, leaves, comp-offs & rules tabs
+    │   │   ├── roster/                 # Generation, comparison, backups, equity & entry modals
+    │   │   ├── validation/             # Validation triggers, conflicts & AI diagnostics panel
+    │   │   ├── Header.jsx
+    │   │   └── Sidebar.jsx
+    │   ├── hooks/                      # Reusable data fetching & mutation hooks
+    │   ├── layouts/                    # DashboardLayout shell
+    │   ├── pages/                      # Route pages (Home, Dashboard, Roster, Validation, Audit, Employees, Masters)
+    │   ├── routes/                     # AppRoutes & sidebar navigation config
+    │   ├── services/                   # Axios API client & domain service modules
+    │   └── utils/                      # Date, formatting & validation helpers
+    ├── index.html
+    ├── package.json
+    ├── vercel.json
+    └── .env.example
+```
+
+---
+
+## Complete System Architecture & Entity-Relationship Model
 
 ### High-Level Architecture Diagram
 
@@ -63,18 +109,53 @@ flowchart LR
     ES -.->|"Optional Plain-English Narrative\n(GROQ_API_KEY / GEMINI_API_KEY)"| LLM["Groq / Gemini Cloud API\n(Deterministic Rule Fallback Offline)"]
 ```
 
-### Technology & Design Stack
+### Entity-Relationship Model (21 PostgreSQL Tables)
 
-- **Frontend**: React 19, React Router v7, Axios (`frontend/src/services/api.js`), Lucide React icons, Vite 8, Tailwind CSS v4, and `oxlint`.
-  - Standalone Home & Guide landing page (`/`) sits outside `DashboardLayout` so new users see the system walkthrough and algorithm diagram before clicking **Open Dashboard** into `/dashboard` and the sidebar modules.
-- **Backend**: Python 3.12, FastAPI (`backend/app/main.py`), Pydantic v2 (`extra="forbid"` strict request validation), SQLAlchemy 2.0 parameterized raw SQL (`text(...)`), PostgreSQL advisory locks (`_acquire_working_entry_advisory_locks`) and nested savepoints (`begin_nested()`), plus pure-Python CSV/TSV and multi-sheet OOXML `.xlsx` export builders (`backend/app/utils/export_utils.py`).
-  - **Router Precedence**: Enhancement routers (`enhancements_roster_router`, `enhancements_rosters_router`, `enhancements_operational_router`, `enhancements_preferences_router`, `enhancements_employee_prefs_router`, `enhancements_notifications_router`) mount ahead of `roster_router` / `rosters_router` so extension routes resolve deterministically alongside core endpoints.
-- **Database Schema (21 PostgreSQL Tables)**:
-  - **18 Core Relational Tables**: `employees`, `pods`, `brands`, `processes`, `employee_assignments`, `employee_availability`, `leaves`, `comp_offs`, `holiday_calendars`, `public_holidays`, `holiday_calendar_brands`, `process_rules`, `process_day_rules`, `rosters`, `roster_entries`, `roster_entry_audit`, `roster_validation_runs`, `roster_conflicts`.
-  - **3 Extended Feature Tables** (idempotently ensured at startup by `ensure_extended_schema()` in [`extended_schema.py`](backend/app/services/extended_schema.py)):
-    - `employee_preferences` (`preferred_process_id`, shift window, `preferred_off_days` JSONB, `avoid_days` JSONB, `max_consecutive_days`)
-    - `roster_approvals` (two-tier `Pod Lead` / `Operations Manager` audit workflow; widens `rosters.check_roster_status` to `Draft`, `Pending Pod Approval`, `Pending Ops Approval`, `Approved`, `Published`, `Finalised`, `Archived`)
-    - `roster_notifications` (severity-tagged operational alerts with `is_read` tracking for published roster edits and leave-driven disruptions)
+```mermaid
+erDiagram
+    pods ||--o{ employees : groups
+    brands ||--o{ processes : owns
+    brands ||--o{ holiday_calendar_brands : links
+    holiday_calendars ||--o{ holiday_calendar_brands : maps
+    holiday_calendars ||--o{ public_holidays : contains
+
+    employees ||--o{ employee_assignments : holds
+    brands ||--o{ employee_assignments : scopes
+    processes ||--o{ employee_assignments : qualifies
+
+    employees ||--o{ employee_availability : defines_weekdays
+    employees ||--o| employee_preferences : prefers
+    processes ||--o{ employee_preferences : favored_queue
+    employees ||--o{ leaves : requests
+    employees ||--o{ comp_offs : earns
+
+    processes ||--o{ process_rules : configures
+    process_rules ||--o{ process_day_rules : defines_weekday_min_staff
+
+    rosters ||--o{ roster_entries : schedules
+    employees ||--o{ roster_entries : assigned_to
+    employee_assignments ||--o{ roster_entries : uses_assignment
+
+    rosters ||--o{ roster_validation_runs : audited_by
+    roster_validation_runs ||--o{ roster_conflicts : flags
+    roster_entries ||--o{ roster_conflicts : references
+
+    rosters ||--o{ roster_entry_audit : tracks
+    rosters ||--o{ roster_approvals : reviews
+    rosters ||--o{ roster_notifications : emits
+```
+
+### Technology, Concurrency & Schema Design
+
+- **Frontend**: React 19, React Router v7, Axios ([`frontend/src/services/api.js`](frontend/src/services/api.js)), Lucide React icons, Vite 8, Tailwind CSS v4, and `oxlint`.
+  - Standalone **Home & System Guide** landing page (`/`) sits outside `DashboardLayout` so first-time users see the setup checklist, roster creation guide, and algorithm pipeline before clicking **Open Dashboard** (`/dashboard`) into the sidebar workspace.
+- **Backend**: Python 3.12, FastAPI ([`backend/app/main.py`](backend/app/main.py)), Pydantic v2 (`extra="forbid"` strict schemas), SQLAlchemy 2.0 parameterized SQL (`text(...)`), PostgreSQL advisory locks (`_acquire_working_entry_advisory_locks`) + `FOR UPDATE` row locking + nested savepoints (`begin_nested()`), and pure-Python CSV/TSV + multi-sheet OOXML `.xlsx` serializers ([`export_utils.py`](backend/app/utils/export_utils.py)).
+  - **API Routers**: [`master_data_routes.py`](backend/app/routes/master_data_routes.py), [`operational_setup_routes.py`](backend/app/routes/operational_setup_routes.py), [`enhancements_routes.py`](backend/app/routes/enhancements_routes.py) (mounted ahead of `roster_router` / `rosters_router`), and [`roster_routes.py`](backend/app/routes/roster_routes.py).
+- **Relational Integrity Highlights (Verified Against Schema)**:
+  - Composite unique key `processes(process_id, brand_id)` enforced by `employee_assignments(process_id, brand_id)` FK (`fk_assignment_process_brand`), guaranteeing an assignment can never pair a queue with the wrong brand.
+  - Unique assignment slot guard `roster_entries(roster_id, assignment_id, roster_date)` plus application advisory locking preventing double `'Working'` shifts on the same date.
+  - Immutable `roster_entry_audit` check constraints enforcing `old_values`/`new_values` integrity per `CREATE`/`UPDATE`/`DELETE` action.
+  - Idempotent startup guard `ensure_extended_schema()` in [`extended_schema.py`](backend/app/services/extended_schema.py) ensuring `employee_preferences`, `roster_approvals`, `roster_notifications`, and widened `rosters.check_roster_status`.
 
 ---
 
@@ -126,13 +207,77 @@ flowchart TD
    - `validate_daily_roster` and `validate_monthly_roster` verify every entry against live rules, writing structured `ERROR` / `WARNING` rows to `roster_validation_runs` and `roster_conflicts`.
    - Approving future leaves/comp-offs or changing weekday availability invokes `reconcile_rosters_after_unavailability()`, automatically locating top fairness-scored replacements (`recommend_backup_employees`) on `Draft` rosters or alerting leads via `roster_notifications`.
 
+### Core Generation Pseudocode
+
+```python
+def generate_monthly_roster(month, year, roster_id, weekly_off_mode, use_preferences):
+    assert roster_status(roster_id) == "Draft" and count_entries(roster_id) == 0
+    allocation_history = {}  # tracks earlier days in the same monthly run
+
+    for day in range(1, days_in_month(year, month) + 1):
+        d = date(year, month, day)
+        open_procs = get_operational_processes(d)  # active + effective process_day_rules
+        for proc in open_procs:
+            proc.candidates = get_eligible_employees(proc, d, check_mode="allocation")
+
+        # Rank every candidate deterministically from lightest to heaviest workload
+        metrics = load_prior_db_and_memory_workload(d, allocation_history)
+        key(emp) = (
+            metrics[emp].monthly_working_days,
+            metrics[emp].consecutive_working_days,
+            metrics[emp].last_working_date or date.min,
+            emp.id,
+        )  # + optional rotating-off / soft preference weights when enabled
+
+        # Order tightest queues first: (eligible_count - required_staff, eligible_count, proc.id)
+        slots = build_prioritized_slots(open_procs, sorted_by=key)
+
+        # Solve max-cardinality bipartite matching (slots <-> candidates) via BFS augmenting paths
+        assigned = bfs_augmenting_path_matching(slots, key)
+        update_in_memory_history(allocation_history, d, assigned)
+```
+
+---
+
+## Database Generation & Schema Initialization
+
+All 21 PostgreSQL tables, constraints, identity columns, and indexes live in [`backend/database/schema.sql`](backend/database/schema.sql) with an idempotent Python CLI runner in [`backend/init_db.py`](backend/init_db.py).
+
+### 1. Create the Empty PostgreSQL Database
+
+```sql
+CREATE DATABASE smart_roster_db;
+```
+
+Ensure `backend/.env` sets `DATABASE_URL` pointing to `smart_roster_db` (see below).
+
+### 2. Generate All 21 Tables (Choose Either Method)
+
+**Option A — Python Initializer Script (Recommended, Idempotent):**
+
+```powershell
+# Create all 21 tables, constraints, and indexes safely
+backend\venv\Scripts\python.exe backend\init_db.py
+
+# Or initialize tables AND insert sample starter data (1 Pod, 1 Brand, 2 Processes, 4 Employees)
+backend\venv\Scripts\python.exe backend\init_db.py --seed
+```
+
+**Option B — Direct PostgreSQL `psql` Execution:**
+
+```bash
+psql "$DATABASE_URL" -f backend/database/schema.sql
+```
+
+Both methods use `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, so running them repeatedly on an existing database is safe and non-destructive.
+
 ---
 
 ## Prerequisites
 
 - **Python** 3.11+ (tested with Python 3.12)
 - **Node.js** 20+ and **npm**
-- **PostgreSQL** 15+ pre-initialized with the 18-table core Smart Roster schema (the 3 additional extension tables auto-create on FastAPI startup)
+- **PostgreSQL** 14+ (run `backend\init_db.py` or `backend/database/schema.sql` to create all 21 tables)
 
 ---
 
@@ -172,6 +317,7 @@ cd backend
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+python init_db.py --seed   # initializes all 21 PostgreSQL tables + starter demo data if empty
 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
@@ -218,7 +364,7 @@ npm --prefix frontend run build
 
 ### Backend Deployment (Render / Railway)
 
-1. Provision a managed **PostgreSQL** instance and apply the core 18-table schema (`ensure_extended_schema()` will create `employee_preferences`, `roster_approvals`, and `roster_notifications` idempotently on boot).
+1. Provision a managed **PostgreSQL** instance and initialize all 21 tables by running `python backend/init_db.py` (or `psql "$DATABASE_URL" -f backend/database/schema.sql`). On startup, `ensure_extended_schema()` also verifies the extended workflow tables idempotently.
 2. Configure the service rooted at `backend`:
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { APP_TITLE } from '../routes/navigationConfig';
+import { API_BASE_URL } from '../services/api';
 import { fetchDemoCredentials } from '../services/authService';
 import { parseRosterApiError } from '../services/rosterService';
 
@@ -30,6 +31,7 @@ function LoginPage() {
   const [errorMsg, setErrorMsg] = useState(null);
   const [demoCreds, setDemoCreds] = useState(null);
   const [demoCredsError, setDemoCredsError] = useState(false);
+  const [credRetryCount, setCredRetryCount] = useState(0);
 
   const targetDestination =
     location.state?.from?.pathname
@@ -61,7 +63,7 @@ function LoginPage() {
       ignore = true;
       controller.abort();
     };
-  }, []);
+  }, [credRetryCount]);
 
   if (isChecking) {
     return (
@@ -202,9 +204,30 @@ function LoginPage() {
                   </div>
                 </div>
               ) : demoCredsError ? (
-                <p className="mt-2.5 text-xs leading-relaxed text-amber-200">
-                  Start the backend API server (`http://127.0.0.1:8000`) to load and verify Operations Manager credentials.
-                </p>
+                <div className="mt-2.5 space-y-2.5">
+                  <p className="text-xs leading-relaxed text-amber-200">
+                    Unable to load credentials from backend API (
+                    <code className="font-mono text-amber-100">
+                      {API_BASE_URL}
+                    </code>
+                    ). Confirm{' '}
+                    {API_BASE_URL.includes('127.0.0.1') ||
+                    API_BASE_URL.includes('localhost')
+                      ? 'VITE_API_BASE_URL is set on Vercel and the local backend is running'
+                      : 'the Render backend has finished waking up (~50s on free tier) and CORS_ORIGINS includes this frontend URL'}
+                    .
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDemoCredsError(false);
+                      setCredRetryCount((prev) => prev + 1);
+                    }}
+                    className="cursor-pointer rounded-lg border border-amber-200/40 bg-white/15 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-white/25"
+                  >
+                    Retry Backend Connection
+                  </button>
+                </div>
               ) : (
                 <div className="mt-3 flex items-center gap-2 text-xs text-slate-200">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
